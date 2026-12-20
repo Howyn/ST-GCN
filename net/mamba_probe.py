@@ -2,7 +2,7 @@
 
 Independent PyTorch implementation of Gu & Dao (COLM 2024), algorithm 2.
 Parameter names follow state-spaces/mamba, mamba_ssm/modules/mamba_simple.py.
-Only the real-valued, single-sequence forward path is needed here.
+Includes the real-valued forward path and optional streaming state.
 """
 import math
 
@@ -36,26 +36,39 @@ class Mamba1(nn.Module):
             step = torch.empty(inner).uniform_(math.log(0.001), math.log(0.1)).exp()
             self.dt_proj.bias.copy_(step.expm1().log())
 
-    def forward(self, tokens):
+    def forward(self, tokens, *, state=None, return_state=False):
+        if state is not None and not return_state:
+            raise ValueError("Set return_state=True when continuing a stream")
         signal, gate = self.in_proj(tokens).chunk(2, dim=-1)
-        causal = self.conv1d(signal.transpose(1, 2))[..., :tokens.size(1)]
+        if return_state:
+            signal = signal.transpose(1, 2)
+            context = self.conv1d.kernel_size[0] - 1
+            previous = signal.new_zeros((*signal.shape[:2], context)) if state is None else state[0]
+            signal = torch.cat((previous, signal), dim=-1)
+            causal = F.conv1d(signal, self.conv1d.weight, self.conv1d.bias, groups=self.conv1d.groups)
+            # Own the cache storage even when the supplied chunk is long.
+            tail = signal[..., signal.size(-1) - context:].clone()
+        else:
+            causal = self.conv1d(signal.transpose(1, 2))[..., :tokens.size(1)]
         u = F.silu(causal.transpose(1, 2))
         low, b, c = self.x_proj(u).split([self.rank, self.states, self.states], dim=-1)
         dt = F.softplus(self.dt_proj(low))
         writes = (dt * u).unsqueeze(-1) * b.unsqueeze(-2)
         if self.reset:
             history = writes
+            hidden = None
         else:
             retention = torch.exp(-dt.unsqueeze(-1) * self.A_log.exp())
             # Unbind once so backward doesn't scatter a full sequence for each step.
             history = []
-            state = torch.zeros_like(writes[:, 0])
+            hidden = torch.zeros_like(writes[:, 0]) if state is None else state[1]
             for keep, write in zip(retention.unbind(1), writes.unbind(1)):
-                state = keep * state + write
-                history.append(state)
+                hidden = keep * hidden + write
+                history.append(hidden)
             history = torch.stack(history, dim=1)
         y = (history * c.unsqueeze(-2)).sum(-1) + self.D * u
-        return self.out_proj(y * F.silu(gate))
+        output = self.out_proj(y * F.silu(gate))
+        return (output, (tail, hidden)) if return_state else output
 
 
 @torch.no_grad()

@@ -1,0 +1,141 @@
+import unittest
+
+import numpy as np
+import torch
+from torch.nn import functional as F
+
+from net.mamba_probe import Mamba1
+from net.online_st_gcn import OnlineSTGCN
+from online_ntu60 import CONDITIONS, VARIANTS, collate, corrupt, endpoints, state_bytes
+
+
+class OnlineTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        torch.set_num_threads(1)
+
+    def setUp(self):
+        torch.manual_seed(3)
+        self.clip = torch.randn(2, 3, 23, 25, 2)
+        self.clip[:, :, :2] = 0
+        self.clip[:, :, 6:10] = 0
+        self.clip[0, :, :, :, 1] = 0
+        self.clip[:, :, 13:17, 2] = 0
+
+    def model(self, variant):
+        return OnlineSTGCN(variant, dropout=0, channels=(8, 16, 32), num_class=5)
+
+    def assert_close(self, actual, expected):
+        torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-5)
+
+    def test_mamba_streaming_matches_existing_api(self):
+        tokens = torch.randn(4, 11, 16)
+        for reset in (False, True):
+            for kernel in (1, 4):
+                with self.subTest(reset=reset, kernel=kernel), torch.inference_mode():
+                    mixer = Mamba1(width=16, states=4, kernel=kernel, expand=1, reset=reset)
+                    whole = mixer(tokens)
+                    state = None
+                    pieces = []
+                    for chunk in tokens.split((1, 3, 2, 5), dim=1):
+                        out, state = mixer(chunk, state=state, return_state=True)
+                        pieces.append(out)
+                    self.assert_close(torch.cat(pieces, dim=1), whole)
+
+    def test_prefix_invariant_in_train_and_eval(self):
+        changed = self.clip.clone()
+        changed[:, :, 11:] = 8 * torch.randn_like(changed[:, :, 11:])
+        for variant in VARIANTS:
+            for training in (False, True):
+                with self.subTest(variant=variant, training=training), torch.no_grad():
+                    net = self.model(variant).train(training)
+                    scores = net(self.clip)
+                    self.assert_close(net(changed)[:, :11], scores[:, :11])
+                    self.assert_close(net(self.clip[:, :, :11]), scores[:, :11])
+                    self.assertGreater((net(changed)[:, 12:] - scores[:, 12:]).abs().max().item(), 1e-4)
+
+    def test_whole_chunk_and_frame_updates(self):
+        for variant in VARIANTS:
+            with self.subTest(variant=variant), torch.inference_mode():
+                net = self.model(variant).eval()
+                expected = net(self.clip)
+                for layout in ((23,), (1, 2, 5, 3, 1, 8, 3), (1,) * 23):
+                    state = None
+                    all_logits = []
+                    sizes = set()
+                    for part in self.clip.split(layout, dim=2):
+                        logits, state = net.stream(part, state)
+                        all_logits.append(logits)
+                        sizes.add(state_bytes(state))
+                    self.assert_close(torch.cat(all_logits, dim=1), expected)
+                    self.assertEqual(state.frames, 23)
+                    self.assertEqual(len(sizes), 1)
+                for t in range(1, self.clip.size(2)):
+                    if t % net.output_stride:
+                        torch.testing.assert_close(expected[:, t], expected[:, t - 1], atol=0, rtol=0)
+
+    def test_interleaved_streams_and_reset(self):
+        for variant in VARIANTS:
+            with self.subTest(variant=variant), torch.inference_mode():
+                net = self.model(variant).eval()
+                a, b = self.clip.split(1)
+                _, a_state = net.stream(a[:, :, :7])
+                _, b_state = net.stream(b[:, :, :10])
+                a_out, _ = net.stream(a[:, :, 7:], a_state)
+                b_out, _ = net.stream(b[:, :, 10:], b_state)
+                self.assert_close(a_out, net(a)[:, 7:])
+                self.assert_close(b_out, net(b)[:, 10:])
+                self.assert_close(net.stream(b, None)[0], net(b))
+                self.assert_close(net.stream(a[:, :, 7:], a_state)[0], a_out)
+
+    def test_classification_loss_trains_spatial_temporal_and_later_blocks(self):
+        net = self.model("mamba")
+        logits = net(self.clip)[:, -1]
+        F.cross_entropy(logits, torch.tensor([0, 1])).backward()
+        for parameter in (net.blocks[0].gcn.conv.weight, net.blocks[6].gcn.conv.weight,
+                          net.blocks[6].temporal.mixer.A_log, net.blocks[8].gcn.conv.weight,
+                          net.classifier.weight):
+            self.assertIsNotNone(parameter.grad)
+            self.assertTrue(parameter.grad.isfinite().all())
+            self.assertGreater(parameter.grad.abs().sum().item(), 0)
+
+    def test_corruption_and_padding_are_prefix_safe(self):
+        x = self.clip[0].numpy()
+        for condition in CONDITIONS:
+            noisy = corrupt(x, condition, 17)
+            self.assertEqual(noisy.dtype, np.float32)
+            np.testing.assert_array_equal(noisy[:, :11], corrupt(x[:, :11], condition, 17))
+            np.testing.assert_array_equal(noisy[:, :2], x[:, :2])
+        (batch,), _, lengths = collate([([self.clip[0, :, :11]], 0, 11), ([self.clip[1]], 1, 23)])
+        model = self.model("conv").eval()
+        with torch.no_grad():
+            self.assert_close(model(batch)[0, :11], model(batch[:1, :, :11])[0])
+        self.assertEqual(endpoints(lengths)["full"].tolist(), [10, 22])
+        self.assertEqual(endpoints(lengths)["observed_25pct"].tolist(), [2, 5])
+        self.assertEqual(endpoints(lengths)["frame_16"].tolist(), [15, 15])
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA unavailable")
+    def test_cuda_default_width_stream_and_training_step(self):
+        clip = self.clip[:1].to("cuda")
+        for variant in VARIANTS:
+            with self.subTest(variant=variant), torch.backends.cudnn.flags(allow_tf32=False):
+                model = OnlineSTGCN(variant).cuda().eval()
+                with torch.inference_mode():
+                    expected = model(clip)
+                    state = None
+                    scores = []
+                    for chunk in clip.split((1, 6, 1, 15), dim=2):
+                        update, state = model.stream(chunk, state)
+                        scores.append(update)
+                    torch.testing.assert_close(torch.cat(scores, dim=1), expected, atol=2e-4, rtol=2e-4)
+                model.train()
+                with torch.autocast("cuda", dtype=torch.bfloat16, enabled=torch.cuda.is_bf16_supported()):
+                    loss = F.cross_entropy(model(clip)[:, -1], torch.tensor([0], device="cuda"))
+                loss.backward()
+                for parameter in model.blocks[6].temporal.parameters():
+                    self.assertIsNotNone(parameter.grad)
+                    self.assertTrue(parameter.grad.isfinite().all())
+
+
+if __name__ == "__main__":
+    unittest.main()
