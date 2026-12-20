@@ -44,9 +44,10 @@ def seed_stats(tables):
                 ranks=ranks, unchanged=stable)
 
 
-def paired_bootstrap(predictions, labels, ids, repeats=10000, seed=2026):
+def paired_bootstrap(predictions, labels, ids, repeats=10000, seed=2026, *, pairs=None):
     """Resample whole rows. Cluster draws retain all rows of each sampled subject."""
-    pairs = (("ab", "frozen"), ("ab", "a"), ("ab", "b"), ("a", "reset"))
+    if pairs is None:
+        pairs = (("ab", "frozen"), ("ab", "a"), ("ab", "b"), ("a", "reset"))
     correct = hits(predictions, labels)
     delta = np.stack([correct[l].astype(float) - correct[r] for l, r in pairs], axis=1)
     delta = 100 * np.concatenate([delta, delta[:, :, 1:].mean(2, keepdims=True)], axis=2)

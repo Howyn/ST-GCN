@@ -24,10 +24,11 @@ def runs(valid):
 
 class PoseRefiner(nn.Module):
     """One set of weights for either direction and every joint/body slot."""
-    def __init__(self, reset=False):
+    def __init__(self, reset=False, *, mixer_factory=None):
         super().__init__()
         self.embed = nn.Linear(6, 32)
-        self.mixer = Mamba1(width=32, states=8, kernel=4, expand=1, reset=reset)
+        self.mixer = (Mamba1(width=32, states=8, kernel=4, expand=1, reset=reset)
+                      if mixer_factory is None else mixer_factory())
         self.head = nn.Linear(32, 3)
         nn.init.zeros_(self.head.weight)
         nn.init.zeros_(self.head.bias)

@@ -69,14 +69,15 @@ def collect(dataset, workers):
     return cache
 
 
-def fit(cache, variant, args, epochs):
+def fit(cache, variant, args, epochs, *, make_refiner=None):
     torch.manual_seed(args.seed)
     rng = torch.Generator().manual_seed(args.seed)
-    net = PoseRefiner(reset=variant == "reset").to(args.device)
+    net = (PoseRefiner(reset=variant == "reset") if make_refiner is None else make_refiner()).to(args.device)
     params = [p for p in net.parameters() if p.requires_grad]
     print(f"{variant} trainable={sum(p.numel() for p in params)}")
-    decay = [p for p in params if p.ndim > 1 and p is not net.mixer.A_log]
-    exempt = [p for p in params if p.ndim == 1 or p is net.mixer.A_log]
+    transition = getattr(net.mixer, "A_log", None)
+    decay = [p for p in params if p.ndim > 1 and p is not transition]
+    exempt = [p for p in params if p.ndim == 1 or p is transition]
     opt = torch.optim.AdamW([{"params": decay, "weight_decay": 0.01},
                              {"params": exempt, "weight_decay": 0.}], lr=0.002)
     total = epochs * math.ceil(len(cache[0]) / 64)
