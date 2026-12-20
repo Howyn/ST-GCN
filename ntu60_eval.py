@@ -169,6 +169,11 @@ def group_in_time(valid, mask, rng):
 
 def perturb(x, name, condition, seed):
     spec = PROTOCOLS[LEGACY.get(condition, condition)]
+    return perturb_spec(x, name, spec, seed)
+
+
+def perturb_spec(x, name, spec, seed):
+    """Run the original sampler with an explicit protocol, without mutating PROTOCOLS."""
     kind = spec["kind"]
     # Share the original random draws across fills and nested severity levels.
     key = f"{seed}/{name}/{kind}".encode()
@@ -184,6 +189,11 @@ def perturb(x, name, condition, seed):
             mask = group_in_time(valid, mask, rng)
         if spec["fill"] == "visible_mean":
             return fill_visible_mean(x, valid, mask)
+        if spec["fill"] == "joint_previous":
+            out = x.copy()
+            for v, m in zip(*np.where(mask.any(0))):
+                out[:, :, v, m] = hold_frames(x[:, :, v, m], valid[:, v, m], mask[:, v, m])
+            return out
     elif kind == "frame":
         present = valid.any(axis=(1, 2))
         mask = present & (rng.random(len(valid)) < spec["probability"])

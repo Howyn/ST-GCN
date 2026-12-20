@@ -26,11 +26,16 @@ def estimate_jitter(x):
     return median / (math.sqrt(6) * 0.6744897501960817)
 
 
-def bilateral_tracks(x):
+def bilateral_tracks(x, *, fixed_sigma_m=None):
     """Use a shared XYZ weight per neighbour. Skip incomplete windows."""
     if x.size(2) < 5:
         return x.clone()
-    scale = RANGE_MULTIPLIER * estimate_jitter(x)[:, None, None, None, :, None]
+    if fixed_sigma_m is None:
+        scale = RANGE_MULTIPLIER * estimate_jitter(x)[:, None, None, None, :, None]
+    else:
+        if not math.isfinite(fixed_sigma_m) or fixed_sigma_m <= 0:
+            raise ValueError("Expected a positive fixed bandwidth in metres")
+        scale = x.new_full((1, 1, 1, 1, 1, 1), fixed_sigma_m)
     complete = x.ne(0).any(1, keepdim=True).unfold(2, 5, 1).all(-1)
     center = x[:, :, 2:-2]
     delta = x.unfold(2, 5, 1) - center.unsqueeze(-1)
