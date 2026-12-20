@@ -9,6 +9,13 @@ from net.utils.graph import Graph
 from net.utils.tgcn import ConvTemporalGraphical
 
 
+def center_observed_joints(x):
+    """Subtract each frame/person's visible-joint centroid, keeping missing joints at zero."""
+    observed = x.ne(0).any(dim=1, keepdim=True)
+    center = x.sum(dim=3, keepdim=True) / observed.sum(dim=3, keepdim=True).clamp_min(1)
+    return (x - center).masked_fill(~observed, 0)
+
+
 class ChannelNorm(nn.LayerNorm):
     """Normalize channels at each frame, joint and person independently."""
 
@@ -90,13 +97,17 @@ class OnlineSTGCN(nn.Module):
     wait_frames = 0  # Additional frames after the first observation.
 
     def __init__(self, variant="mamba", *, in_channels=3, num_class=60, dropout=0.5,
-                 channels=(64, 128, 256)):
+                 channels=(64, 128, 256), coordinates="legacy"):
         super().__init__()
         if variant not in {"conv", "mamba", "gru"}:
             raise ValueError(f"Unknown temporal operator: {variant}")
+        if coordinates not in {"legacy", "centered"}:
+            raise ValueError(f"Unknown coordinate representation: {coordinates}")
+        self.coordinates = coordinates
         self.register_buffer("A", torch.tensor(Graph(layout="ntu-rgb+d", strategy="spatial").A,
                                                dtype=torch.float32))
-        self.input_norm = nn.LayerNorm(in_channels * self.A.size(1))
+        self.input_norm = (nn.LayerNorm(in_channels * self.A.size(1))
+                           if coordinates == "legacy" else nn.Identity())
         self.blocks = nn.ModuleList()
         self.edge_importance = nn.ParameterList()
         widths = [channels[0]] * 4 + [channels[1]] * 3 + [channels[2]] * 3
@@ -129,6 +140,8 @@ class OnlineSTGCN(nn.Module):
         start = 0 if state is None else state.frames
         if state is not None and (state.last_logits.size(0) != n or state.layers[0].size(0) != n * m):
             raise ValueError("Start a new stream when batch size or person slots change")
+        if self.coordinates == "centered":
+            x = center_observed_joints(x)
         x = x.permute(0, 4, 2, 3, 1).reshape(n * m, t, v * c)
         x = self.input_norm(x).reshape(n * m, t, v, c).permute(0, 3, 1, 2)
         caches = [None] * len(self.blocks) if state is None else list(state.layers)

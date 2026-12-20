@@ -5,7 +5,7 @@ import torch
 from torch.nn import functional as F
 
 from net.mamba_probe import Mamba1
-from net.online_st_gcn import OnlineSTGCN
+from net.online_st_gcn import OnlineSTGCN, center_observed_joints
 from online_ntu60 import CONDITIONS, VARIANTS, collate, corrupt, endpoints, state_bytes
 
 
@@ -114,12 +114,38 @@ class OnlineTests(unittest.TestCase):
         self.assertEqual(endpoints(lengths)["observed_25pct"].tolist(), [2, 5])
         self.assertEqual(endpoints(lengths)["frame_16"].tolist(), [15, 15])
 
+    def test_centered_coordinates_preserve_pose_and_missing_observations(self):
+        observed = self.clip.ne(0).any(dim=1, keepdim=True)
+        shifted = (self.clip + self.clip.new_tensor([4, -2, 3]).view(1, 3, 1, 1, 1))
+        centered = center_observed_joints(self.clip)
+        self.assert_close(center_observed_joints(shifted.masked_fill(~observed, 0)), centered)
+        self.assertEqual(centered.masked_select(~observed).count_nonzero().item(), 0)
+        self.assert_close(centered.sum(dim=3), torch.zeros_like(centered.sum(dim=3)))
+        self.assert_close(centered[:, :, 2, 0] - centered[:, :, 2, 1],
+                          self.clip[:, :, 2, 0] - self.clip[:, :, 2, 1])
+
+    def test_centered_inputs_use_only_current_and_historical_frames(self):
+        for variant in ("conv", "mamba"):
+            with self.subTest(variant=variant), torch.inference_mode():
+                net = OnlineSTGCN(variant, dropout=0, channels=(8, 16, 32), coordinates="centered").eval()
+                expected = net(self.clip)
+                changed = self.clip.clone()
+                changed[:, :, 11:] *= -2
+                self.assert_close(net(changed)[:, :11], expected[:, :11])
+                state = None
+                scores = []
+                for chunk in self.clip.split((3, 6, 1, 13), dim=2):
+                    update, state = net.stream(chunk, state)
+                    scores.append(update)
+                self.assert_close(torch.cat(scores, dim=1), expected)
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA unavailable")
     def test_cuda_default_width_stream_and_training_step(self):
         clip = self.clip[:1].to("cuda")
-        for variant in VARIANTS:
-            with self.subTest(variant=variant), torch.backends.cudnn.flags(allow_tf32=False):
-                model = OnlineSTGCN(variant).cuda().eval()
+        modes = [(variant, "legacy") for variant in VARIANTS] + [("conv", "centered"), ("mamba", "centered")]
+        for variant, coordinates in modes:
+            with self.subTest(variant=variant, coordinates=coordinates), torch.backends.cudnn.flags(allow_tf32=False):
+                model = OnlineSTGCN(variant, coordinates=coordinates).cuda().eval()
                 with torch.inference_mode():
                     expected = model(clip)
                     state = None

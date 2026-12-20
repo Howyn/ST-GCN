@@ -146,8 +146,9 @@ def evaluate(model, samples, args, protocol):
 def train_model(variant, samples, args, protocol):
     # Copy the same initial tensors into every operator's shared backbone.
     torch.manual_seed(protocol["seed"])
-    reference = OnlineSTGCN("conv").state_dict()
-    model = OnlineSTGCN(variant)
+    coordinates = protocol.get("coordinates", "legacy")
+    reference = OnlineSTGCN("conv", coordinates=coordinates).state_dict()
+    model = OnlineSTGCN(variant, coordinates=coordinates)
     model.load_state_dict({k: v for k, v in reference.items()
                            if variant == "conv" or not k.startswith("blocks.6.temporal.")}, strict=False)
     model.to(args.device)
@@ -273,15 +274,32 @@ def records(samples):
     return [(path.stem, label) for path, label in samples]
 
 
+def match_development(path, protocol, train, dev):
+    """Match the first run's data and settings before a coordinate-only comparison."""
+    reference = read_json(path)
+    for key in ("seed", "dev_subjects", "conditions", "ratios", "fixed_frames", "period", "gap",
+                "gaussian_std_m", "epochs", "batch", "lr", "clean_train", "bf16",
+                "torch", "numpy", "training_device", "training_gpu"):
+        if reference["protocol"][key] != protocol[key]:
+            raise ValueError(f"Development reference differs in {key}")
+    for name, samples in (("train", train), ("dev", dev)):
+        if reference[name] != [[sample, label] for sample, label in records(samples)]:
+            raise ValueError(f"Development reference differs in the {name} sample list")
+
+
 def develop(args):
     commit = revision()
     train, dev = develop_split(args.raw, args.seed, args.train_per_class, args.dev_per_class)
-    protocol = dict(commit=commit, seed=args.seed, dev_subjects=DEV_SUBJECTS, variants=args.variants,
-                    conditions=CONDITIONS, ratios=RATIOS, fixed_frames=FIXED, period=PERIOD, gap=GAP,
+    protocol = dict(commit=commit, seed=args.seed, dev_subjects=list(DEV_SUBJECTS), variants=args.variants,
+                    coordinates=args.coordinates, conditions=list(CONDITIONS), ratios=list(RATIOS),
+                    fixed_frames=list(FIXED), period=PERIOD, gap=GAP,
                     gaussian_std_m=GAUSSIAN_STD, epochs=args.epochs, batch=args.batch, lr=args.lr,
                     clean_train=args.clean_train, bf16=args.bf16, test_ids_sha256=TEST_IDS_SHA256,
                     torch=str(torch.__version__), numpy=np.__version__, training_device=args.device,
                     training_gpu=torch.cuda.get_device_name() if args.device == "cuda" else None)
+    if args.match_development:
+        match_development(args.match_development, protocol, train, dev)
+        protocol["reference_manifest_sha256"] = sha256(args.match_development)
     args.run.mkdir(parents=True, exist_ok=False)
     write_json(args.run / "protocol.json", dict(protocol=protocol, train=records(train), dev=records(dev)))
     print(f"train={len(train)} dev={len(dev)} variants={args.variants}", flush=True)
@@ -299,6 +317,8 @@ def lock_or_test(args):
     manifest_path = args.run / "protocol.json"
     manifest = read_json(manifest_path)
     protocol = manifest["protocol"]
+    if not {"conv", "mamba"} <= set(protocol["variants"]):
+        raise ValueError("A baseline-only development run cannot be locked or tested")
     if protocol["commit"] != revision():
         raise ValueError("Use the exact committed code from development")
     files = [manifest_path]
@@ -330,7 +350,7 @@ def lock_or_test(args):
         destination = out / f"{variant}.json"
         if destination.exists():
             continue
-        model = OnlineSTGCN(variant)
+        model = OnlineSTGCN(variant, coordinates=protocol.get("coordinates", "legacy"))
         model.load_state_dict(torch.load(args.run / f"{variant}.pt", map_location="cpu", weights_only=True))
         result = evaluate(model.to(args.device), samples, args, protocol)
         write_json(destination, result)
@@ -357,6 +377,8 @@ def main():
     dev.add_argument("--lr", type=float, default=0.001)
     dev.add_argument("--clean-train", action="store_true")
     dev.add_argument("--bf16", action="store_true")
+    dev.add_argument("--coordinates", choices=("legacy", "centered"), default="legacy")
+    dev.add_argument("--match-development", type=Path, help="Require the saved split and training recipe")
     args = parser.parse_args()
     if args.stage != "lock":
         if args.batch < 1 or args.workers < 0:
@@ -366,8 +388,9 @@ def main():
     if args.stage == "develop":
         if args.epochs < 1 or min(args.train_per_class, args.dev_per_class) < 0 or args.lr <= 0:
             parser.error("Expected positive epochs and learning rate, and nonnegative split caps")
-        if len(args.variants) != len(set(args.variants)) or not {"conv", "mamba"} <= set(args.variants):
-            parser.error("Use conv and mamba once each, optionally adding gru")
+        if len(args.variants) != len(set(args.variants)) or (
+                args.variants != ["conv"] and not {"conv", "mamba"} <= set(args.variants)):
+            parser.error("Use conv alone for development or use conv and mamba, optionally adding gru")
         if args.bf16 and (args.device != "cuda" or not torch.cuda.is_bf16_supported()):
             parser.error("--bf16 requires a CUDA GPU with bfloat16 support")
         develop(args)

@@ -33,7 +33,10 @@ def select(rows, raw, per_class, seed, *, dev):
 def control_inputs(clean):
     # Keep only the presence of each person slot at each timestamp.
     present = clean.ne(0).any(dim=(1, 3), keepdim=True)
-    dummy_xyz = clean.new_tensor([0.25, 0.5, 2.5]).view(1, 3, 1, 1, 1)
+    # A non-degenerate fixed set of joints survives the centered representation.
+    joint = torch.linspace(-1, 1, clean.size(3), device=clean.device, dtype=clean.dtype)
+    dummy_xyz = torch.stack((0.25 + joint * 0.2, 0.5 + joint.square() * 0.3,
+                             2.5 + joint * 0.1)).view(1, 3, 1, -1, 1)
     slot_only = (present * dummy_xyz).expand_as(clean).contiguous()
     return slot_only, torch.zeros_like(clean)
 
@@ -84,7 +87,7 @@ def audit(model, samples, args, seed, conditions):
     return report
 
 
-def overfit(samples, args, seed):
+def overfit(samples, args, seed, coordinates):
     """Fit four clean classes, using the full endpoint and a fixed in-memory batch."""
     groups_by_label = defaultdict(list)
     for sample in samples:
@@ -97,7 +100,7 @@ def overfit(samples, args, seed):
     (batch,), labels, lengths = collate([dataset[i] for i in range(len(dataset))])
     batch, labels, lengths = (tensor.to(args.device) for tensor in (batch, labels, lengths))
     torch.manual_seed(seed)
-    model = OnlineSTGCN("conv", dropout=0).to(args.device)
+    model = OnlineSTGCN("conv", dropout=0, coordinates=coordinates).to(args.device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=0.001, weight_decay=0.01)
     groups = torch.arange(len(labels), device=batch.device).split(args.batch)
 
@@ -141,13 +144,15 @@ def main():
     manifest = read_json(args.run / "protocol.json")
     protocol = manifest["protocol"]
     seed = protocol["seed"]
+    coordinates = protocol.get("coordinates", "legacy")
     fit = select(manifest["train"], args.raw, args.per_class, seed, dev=False)
     dev = select(manifest["dev"], args.raw, args.per_class, seed, dev=True)
-    report = dict(checkpoint_commit=protocol["commit"], seed=seed, per_class=args.per_class,
+    report = dict(checkpoint_commit=protocol["commit"], coordinates=coordinates,
+                  seed=seed, per_class=args.per_class,
                   sample_ids={"fit": [path.stem for path, _ in fit], "dev": [path.stem for path, _ in dev]},
                   audit={})
     for variant in protocol["variants"]:
-        model = OnlineSTGCN(variant)
+        model = OnlineSTGCN(variant, coordinates=coordinates)
         model.load_state_dict(torch.load(args.run / f"{variant}.pt", map_location="cpu", weights_only=True))
         model.to(args.device).eval()
         report["audit"][variant] = {}
@@ -160,7 +165,7 @@ def main():
                     print(f"  {point} {condition} {stats}", flush=True)
         del model
     if args.overfit_steps:
-        report["overfit"] = overfit(fit, args, seed)
+        report["overfit"] = overfit(fit, args, seed, coordinates)
         print("clean FP32 overfit", report["overfit"]["trace"], flush=True)
     path = args.run / "diagnostic.json"
     write_json(path, report)

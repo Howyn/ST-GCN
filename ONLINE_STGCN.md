@@ -61,7 +61,7 @@ OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -u online_ntu60.py test --device cuda
 
 ```bash
 git fetch https://gh-proxy.com/https://github.com/Howyn/ST-GCN.git refs/heads/codex/online-stgcn-mamba
-git show FETCH_HEAD:diagnose_online_ntu60.py | OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -u - --workers 0 --batch 2
+git show 019267d:diagnose_online_ntu60.py | OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -u - --workers 0 --batch 2
 ```
 
 脚本从原方案训练清单和内部开发清单各取每类最多四条，报告第 32 帧和完整端点的准确率。真实扰动报告输入发生变化的样本数、类别发生变化的样本数，以及去掉类别共同偏移后的 logit 变化。全零输入保留原时间轴，固定坐标输入额外保留各帧的人物槽是否有观测。对照用于检查预测是否主要依赖时间或两人／单人模式，两种输入均可能超出训练时的数据分布。
@@ -69,3 +69,26 @@ git show FETCH_HEAD:diagnose_online_ntu60.py | OMP_NUM_THREADS=1 MKL_NUM_THREADS
 脚本随后在八条干净训练片段上从头拟合因果卷积基线。该诊断使用 FP32、关闭 dropout，且只监督完整端点，最多更新 160 次。它检查简化条件下基线能否拟合真实样本。所有诊断写到原运行目录的 `diagnostic.json`，不覆写已有训练权重和指标，也不加载正式测试集。
 
 首轮 RTX 3080 Ti 的 FP32 单流模型耗时已测得。因果卷积与 Mamba 的首帧 P95 分别为 5.59／6.20 ms，逐帧更新均值为 3.54／3.84 ms，逐帧 P95 为 5.40／5.99 ms。两组首帧均无需等待未来帧。峰值已分配显存为 48.27／46.54 MiB，状态张量为 2.15／2.02 MiB。该测量使用设备上的合成坐标，耗时范围见上文。
+
+### 诊断结果与输入对照
+
+首轮诊断各抽 240 条训练和开发片段。在第 32 帧和完整端点，保留人物槽占用并把真实骨架换成固定坐标，两组的 Top-1 逐条均一致。开发样本的高斯噪声和关节遮挡确实修改了输入，两组都未改变任何类别。全零输入在第 32 帧使两组各有 239 条预测改变，说明仅保留片段时钟解释不了原预测。简化的 FP32 干净卷积基线在第 60 步达到 8／8。这些结果支持优先排查共同坐标输入，尚未定位导致预测集中的训练机制。
+
+输入对照仅把针对整个 XYZ 向量的输入 LayerNorm 替换为同帧、同人物的可见关节质心中心化。保留各轴的米制尺度及关节间相对坐标。全零关节仍作为缺失，空帧和空人物槽保持全零。中心化会去掉整个人同时平移的信息，可见关节集合的变化也会移动质心。卷积与 Mamba 的其他层、监督端点、增强、数据及训练预算沿用首轮方案。
+
+先跑一个卷积基线对照，正式评估仍关闭。下列命令在现有在线工作树中切到新提交，验证参照运行的训练配置及样本清单，并另存此次结果。新诊断的槽位对照使用一套关节彼此不同的固定坐标，使其经过中心化后仍保留人物槽占用信息。
+
+```bash
+cd /root/autodl-tmp/ST-GCN-online
+git fetch https://gh-proxy.com/https://github.com/Howyn/ST-GCN.git refs/heads/codex/online-stgcn-mamba
+git switch --detach FETCH_HEAD
+python -m unittest discover -s tests -p 'test_online_stgcn.py' -v
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -u online_ntu60.py develop \
+  --device cuda --bf16 --workers 4 --variants conv --coordinates centered \
+  --match-development work_dir/online_stgcn_mamba/dev_2026/protocol.json \
+  --run work_dir/online_stgcn_mamba/dev_2026_centered_conv
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -u diagnose_online_ntu60.py \
+  --run work_dir/online_stgcn_mamba/dev_2026_centered_conv --overfit-steps 0
+```
+
+比较第 32 帧及完整序列准确率、预测类别分布、替换成固定坐标时的预测变化，以及受扰输入的 logit 变化。只有恢复出可用的基线后，再做同一输入表示的卷积／Mamba 配对开发实验。
