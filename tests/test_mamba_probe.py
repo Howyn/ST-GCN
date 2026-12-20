@@ -8,6 +8,29 @@ from net.st_gcn import Model
 
 
 class MambaProbeTests(unittest.TestCase):
+    def test_block7_taps_before_second_downsampling_and_preserves_base(self):
+        model = Model(3, 60, dict(layout="ntu-rgb+d", strategy="spatial"), True).eval()
+        x = torch.randn(1, 3, 32, 25, 2)
+        x[:, :, 9:] = 0
+        x[..., 1] = 0
+        tapped = []
+        hook = model.st_gcn_networks[6].register_forward_hook(
+            lambda module, inputs, output: tapped.append(output[0].mean(-1)))
+        pooled, tokens, valid = frozen_features(model, x, block=7)
+        hook.remove()
+        self.assertEqual(tokens.shape, (1, 2, 16, 128))
+        self.assertEqual(valid.sum().item(), 5)
+        torch.testing.assert_close(tokens[0], tapped[0].transpose(1, 2))
+        baseline, last, _ = frozen_features(model, x)
+        self.assertEqual(last.shape, (1, 2, 8, 256))
+        torch.testing.assert_close(baseline, pooled, rtol=0, atol=0)
+        for reset in (True, False):
+            head = TemporalAdapter(reset=reset, block=7)
+            pred = head(pooled, tokens, valid)
+            torch.testing.assert_close(pred, baseline, rtol=0, atol=0)
+            pred.sum().backward()
+            self.assertGreater(head.up.weight.grad.abs().sum().item(), 0)
+
     def test_mamba_matches_stepwise_equations(self):
         torch.manual_seed(42)
         layer = Mamba1(width=8, states=4).double()

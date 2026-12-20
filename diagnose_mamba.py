@@ -7,23 +7,25 @@ import torch
 
 from net.mamba_probe import TemporalAdapter, classify
 from ntu60_eval import PROTOCOLS, RAW, ROOT, SHA256, WEIGHTS, load_model
-from probe_mamba import (CONDITIONS, TRAIN_HASH, ProbeClips, batches, encode,
-                         select_samples)
+from probe_data import CONDITIONS, TRAIN_HASH, ProbeClips, batches, encode, select_samples
 
 
 def load_heads(run, report, device):
     heads = {}
+    block = report.get("block", 10)  # The original screen did not store a tap.
     for name in ("mamba", "reset"):
         saved = torch.load(run / f"{name}.pt", map_location="cpu", weights_only=True)
         if (saved["variant"], saved["backbone"], saved["seed"], saved["epoch"]) != (
                 name, SHA256, report["seed"], report["epochs"]):
             raise ValueError(f"{name}.pt and results.json do not match")
-        head = TemporalAdapter(reset=name == "reset")
+        if saved.get("block", 10) != block:
+            raise ValueError(f"{name}.pt and results.json disagree on ST-GCN block")
+        head = TemporalAdapter(reset=name == "reset", block=block)
         head.load_state_dict(saved["adapter"], strict=True)
         heads[name] = head.to(device).eval()
     # Change only the recurrence flag. Keep the trained Mamba's local kernel,
     # current-step write/read, D, gate, normalization and residual projection.
-    off = TemporalAdapter(reset=True)
+    off = TemporalAdapter(reset=True, block=block)
     off.load_state_dict(heads["mamba"].state_dict(), strict=True)
     heads["history_off"] = off.to(device).eval()
     return heads
@@ -82,6 +84,19 @@ def summarize(outputs, labels, reference):
     return dict(dev_pct=accuracy, paired=comparisons)
 
 
+def diagnose(run, report, model, dev, device):
+    """Reuse the development feature cache when called directly after training."""
+    heads = load_heads(run, report, device)
+    logits = predict(model, heads, dev, device)
+    results = summarize(logits, dev[-1], report["summary"]["dev_pct"])
+    results["block"] = report.get("block", 10)
+    target = run / "history_diagnostic.json"
+    target.write_text(json.dumps(results, indent=2))
+    print("Replay OK. All three original development results reproduced.")
+    print(json.dumps(results["paired"], indent=2))
+    print(f"Saved {target}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", type=Path, default=ROOT / "work_dir/mamba_probe/screen_2026")
@@ -91,6 +106,7 @@ def main():
     parser.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
     args = parser.parse_args()
     report = json.loads((args.run / "results.json").read_text())
+    args.block = report.get("block", 10)
     if (report["weights"] != SHA256 or report["train_split_sha256"] != TRAIN_HASH or
             report["protocols"] != {k: PROTOCOLS[k] for k in CONDITIONS}):
         raise ValueError("Backbone, split or perturbation settings differ from the saved run")
@@ -100,16 +116,9 @@ def main():
         raise ValueError("Development IDs or order differ from saved run")
     torch.backends.cudnn.benchmark = False
     torch.backends.cudnn.deterministic = True
-    heads = load_heads(args.run, report, args.device)
     model = load_model(args.weights).to(args.device).requires_grad_(False)
     dev = encode(model, ProbeClips(samples, seed, False), args)
-    logits = predict(model, heads, dev, args.device)
-    results = summarize(logits, dev[-1], report["summary"]["dev_pct"])
-    target = args.run / "history_diagnostic.json"
-    target.write_text(json.dumps(results, indent=2))
-    print("Replay OK. All three original development results reproduced.")
-    print(json.dumps(results["paired"], indent=2))
-    print(f"Saved {target}")
+    diagnose(args.run, report, model, dev, args.device)
 
 
 if __name__ == "__main__":

@@ -11,6 +11,19 @@ from probe_mamba import CONDITIONS, scores
 
 
 class DiagnosticTests(unittest.TestCase):
+    def test_block7_checkpoint_is_separate_from_old_screen(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            for name in ("mamba", "reset"):
+                head = TemporalAdapter(reset=name == "reset", block=7)
+                torch.save(dict(adapter=head.state_dict(), variant=name, backbone=SHA256,
+                                seed=2026, epoch=6, block=7), run / f"{name}.pt")
+            report = dict(seed=2026, epochs=6, block=7)
+            for head in load_heads(run, report, "cpu").values():
+                self.assertEqual(head.down[1].in_features, 128)
+            with self.assertRaisesRegex(ValueError, "disagree"):
+                load_heads(run, dict(report, block=10), "cpu")
+
     def test_paired_changes_include_switches_between_two_wrong_labels(self):
         # Three gains, three losses, three wrong-to-wrong, unchanged clean.
         y = torch.zeros(12, dtype=torch.long)

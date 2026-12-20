@@ -11,6 +11,9 @@ from torch import nn
 from torch.nn import functional as F
 
 
+BLOCK_CHANNELS = {7: 128, 10: 256}
+
+
 class Mamba1(nn.Module):
     def __init__(self, width=64, states=16, kernel=4, expand=2, reset=False):
         super().__init__()
@@ -56,14 +59,14 @@ class Mamba1(nn.Module):
 
 
 @torch.no_grad()
-def frozen_features(model, x):
-    """Keep the exact original pooling path; mask only the added branch."""
+def frozen_features(model, x, block=10):
+    """Always pool block 10 for the base path. Only the side branch changes."""
     n, _, t, _, m = x.shape
-    features = model.forward_features(x)
-    steps = features.size(2)
+    features, temporal = model.forward_features(x, tap_block=block)
+    steps = temporal.size(2)
     pooled = F.avg_pool2d(features, features.shape[2:]).view(n, m, -1).mean(1)
-    tokens = features.mean(-1).transpose(1, 2).reshape(n, m, steps, -1)
-    # NTU60 uses 300 input frames, two stride-2 blocks and 75 output steps.
+    tokens = temporal.transpose(1, 2).reshape(n, m, steps, BLOCK_CHANNELS[block])
+    # NTU60: one stride-2 block at tap 7, two at tap 10.
     present = x.ne(0).any(dim=(1, 3)).transpose(1, 2)
     valid = present.reshape(n, m, steps, t // steps).any(-1)
     return pooled, tokens, valid
@@ -71,9 +74,10 @@ def frozen_features(model, x):
 
 class TemporalAdapter(nn.Module):
     """Apply a pooled residual before the unchanged 256-to-60 classifier."""
-    def __init__(self, reset=False):
+    def __init__(self, reset=False, block=10):
         super().__init__()
-        self.down = nn.Sequential(nn.LayerNorm(256), nn.Linear(256, 64, bias=False))
+        channels = BLOCK_CHANNELS[block]
+        self.down = nn.Sequential(nn.LayerNorm(channels), nn.Linear(channels, 64, bias=False))
         self.mixer = Mamba1(reset=reset)
         self.norm = nn.LayerNorm(64)
         self.drop = nn.Dropout(0.1)

@@ -1,6 +1,5 @@
 """Paired Mamba-1 screen on NTU60 X-Sub training subjects only."""
 import argparse
-import hashlib
 import json
 import math
 from pathlib import Path
@@ -8,78 +7,12 @@ from pathlib import Path
 import numpy as np
 import torch
 from torch.nn import functional as F
-from torch.utils.data import DataLoader, Dataset
 
-from net.mamba_probe import TemporalAdapter, classify, frozen_features
-from ntu60_eval import (PROTOCOLS, RAW, ROOT, SHA256, WEIGHTS, Skeletons,
-                        load_model, split_samples)
-
-
-CONDITIONS = ("clean", "gaussian", "joint_block20", "frame_block20")
-DEV_SUBJECTS = {13, 28}
-TRAIN_HASH = "b1d2e8638615e0895033a908fa63655f061016272cfedca595d5ea530370cc55"
-
-
-def select_samples(raw, seed, smoke):
-    samples = split_samples(raw, training=True)
-    ids = "\n".join(p.stem for p, _ in samples)
-    if hashlib.sha256(ids.encode()).hexdigest() != TRAIN_HASH:
-        raise ValueError(f"Expected the 40,091 NTU60 X-Sub training IDs, got {len(samples)}. Check {raw}")
-    rng = np.random.default_rng(seed)
-    train, dev = [], []
-    for label in range(60):
-        group = [item for item in samples if item[1] == label]
-        rng.shuffle(group)
-        held = [item for item in group if int(item[0].stem[9:12]) in DEV_SUBJECTS]
-        fit = [item for item in group if int(item[0].stem[9:12]) not in DEV_SUBJECTS]
-        train.extend(fit[:4 if smoke else 80])
-        dev.extend(held[:1 if smoke else 20])
-    return train, dev
-
-
-class ProbeClips(Dataset):
-    """One fixed condition per fit clip, all four on each development clip."""
-    def __init__(self, samples, seed, train):
-        self.samples = samples
-        self.train = train
-        self.views = ([Skeletons(samples, [c], seed) for c in CONDITIONS] if train
-                      else [Skeletons(samples, CONDITIONS, seed)])
-
-    def __len__(self):
-        return len(self.samples)
-
-    def __getitem__(self, index):
-        data, label = self.views[index % len(self.views)][index]
-        return np.stack(list(data.values())), label
-
-
-@torch.no_grad()
-def encode(model, clips, args):
-    # Keep at most 16 skeletons in one backbone pass, including development views.
-    views = 1 if clips.train else len(CONDITIONS)
-    loader = DataLoader(clips, batch_size=16 // views, num_workers=args.workers,
-                        pin_memory=args.device == "cuda")
-    cache = None
-    cursor = 0
-    for i, (inputs, _) in enumerate(loader):
-        x = inputs.flatten(0, 1).to(args.device, non_blocking=True)
-        features = frozen_features(model, x)
-        if cache is None:
-            torch.testing.assert_close(classify(model, features[0]), model(x), rtol=0, atol=0)
-            cache = [torch.empty((len(clips) * views, *f.shape[1:]), dtype=f.dtype)
-                     for f in features]
-        for dest, src in zip(cache, features):
-            dest[cursor:cursor + len(x)].copy_(src)
-        cursor += len(x)
-        if i % 50 == 0 or i + 1 == len(loader):
-            print(f"Encoded {cursor}/{len(clips) * views}", flush=True)
-    labels = torch.tensor([label for _, label in clips.samples]).repeat_interleave(views)
-    return (*cache, labels)
-
-
-def batches(cache, order, device, batch_size=64):
-    for indices in order.split(batch_size):
-        yield tuple(t.index_select(0, indices).to(device) for t in cache)
+from diagnose_mamba import diagnose
+from net.mamba_probe import BLOCK_CHANNELS, TemporalAdapter, classify
+from ntu60_eval import PROTOCOLS, RAW, ROOT, SHA256, WEIGHTS, load_model
+from probe_data import (CONDITIONS, DEV_SUBJECTS, TRAIN_HASH, ProbeClips, batches,
+                        encode, select_samples)
 
 
 @torch.no_grad()
@@ -103,7 +36,7 @@ def scores(model, adapter, dev, device):
 def fit(model, train, dev, variant, args, epochs):
     torch.manual_seed(args.seed)
     rng = torch.Generator().manual_seed(args.seed)
-    adapter = TemporalAdapter(reset=variant == "reset").to(args.device)
+    adapter = TemporalAdapter(reset=variant == "reset", block=args.block).to(args.device)
     params = [p for p in adapter.parameters() if p.requires_grad]
     print(f"{variant} trainable={sum(p.numel() for p in params)}")
     pooled, tokens, valid, _ = next(batches(dev, torch.arange(8), args.device))
@@ -142,7 +75,7 @@ def fit(model, train, dev, variant, args, epochs):
               {k: round(v, 3) for k, v in metrics.items()}, flush=True)
     # Both variants use the same predetermined final epoch, no best-of-run selection.
     torch.save(dict(adapter=adapter.state_dict(), variant=variant, backbone=SHA256,
-                    seed=args.seed, epoch=epochs), args.output / f"{variant}.pt")
+                    seed=args.seed, epoch=epochs, block=args.block), args.output / f"{variant}.pt")
     return history
 
 
@@ -154,21 +87,37 @@ def main():
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--seed", type=int, default=2026)
     parser.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
+    parser.add_argument("--block", choices=sorted(BLOCK_CHANNELS), type=int, default=10,
+                        help="ST-GCN feature source for both adapters (base path always uses 10)")
+    parser.add_argument("--diagnose", action="store_true", help="Reuse dev features for history ablation")
     parser.add_argument("--smoke", action="store_true", help="240 fit clips, 60 dev clips, one epoch")
     args = parser.parse_args()
     if args.device == "cuda" and not torch.cuda.is_available():
         parser.error("CUDA unavailable")
-    args.output /= f"{'smoke' if args.smoke else 'screen'}_{args.seed}"
+    tag = f"{'smoke' if args.smoke else 'screen'}_{args.seed}"
+    args.output /= tag if args.block == 10 else f"{tag}_block{args.block}"
     args.output.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(args.seed)
     torch.backends.cudnn.benchmark = False
     torch.backends.cudnn.deterministic = True
     epochs = 1 if args.smoke else 6
     fit_ids, dev_ids = select_samples(args.raw, args.seed, args.smoke)
+    manifest = dict(seed=args.seed, epochs=epochs, weights=SHA256,
+                    train_split_sha256=TRAIN_HASH, protocols={k: PROTOCOLS[k] for k in CONDITIONS},
+                    fit=[[p.stem, CONDITIONS[i % len(CONDITIONS)]] for i, (p, _) in enumerate(fit_ids)],
+                    dev=[p.stem for p, _ in dev_ids])
+    old = args.output.parent / tag / "results.json"
+    if args.block == 7 and old.is_file():
+        previous = json.loads(old.read_text())
+        for key, value in manifest.items():
+            if previous[key] != value:
+                raise ValueError(f"Mismatch with block 10 screen: {key}")
+        print("Block 10 sample IDs, training views and protocol settings matched.")
     print(f"TRAIN split only: fit={len(fit_ids)}, dev={len(dev_ids)}, subjects={sorted(DEV_SUBJECTS)}")
     model = load_model(args.weights).to(args.device).requires_grad_(False)
     train = encode(model, ProbeClips(fit_ids, args.seed, True), args)
     dev = encode(model, ProbeClips(dev_ids, args.seed, False), args)
+    print(f"Block {args.block} train tokens: {tuple(train[1].shape)}")
     baseline = scores(model, None, dev, args.device)
     print("Frozen ST-GCN dev", baseline, flush=True)
     runs = {k: fit(model, train, dev, k, args, epochs) for k in ("reset", "mamba")}
@@ -177,14 +126,13 @@ def main():
     delta = {f"mamba_minus_{k}_pp": {c: final["mamba"][c] - final[k][c] for c in baseline}
              for k in ("reset", "frozen")}
     summary = dict(dev_pct=final, **delta)
-    report = dict(summary=summary, history=runs, seed=args.seed, epochs=epochs,
-                  torch=str(torch.__version__), numpy=np.__version__, weights=SHA256,
-                  train_split_sha256=TRAIN_HASH, protocols={k: PROTOCOLS[k] for k in CONDITIONS},
-                  fit=[[p.stem, CONDITIONS[i % len(CONDITIONS)]] for i, (p, _) in enumerate(fit_ids)],
-                  dev=[p.stem for p, _ in dev_ids])
+    report = dict(summary=summary, history=runs, block=args.block, **manifest,
+                  torch=str(torch.__version__), numpy=np.__version__)
     (args.output / "results.json").write_text(json.dumps(report, indent=2))
     print(json.dumps(summary, indent=2))
     print(f"Saved {args.output}")
+    if args.diagnose:
+        diagnose(args.output, report, model, dev, args.device)
 
 
 if __name__ == "__main__":

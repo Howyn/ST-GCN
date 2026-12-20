@@ -66,8 +66,10 @@ class Model(nn.Module):
         # fcn for prediction
         self.fcn = nn.Conv2d(256, num_class, kernel_size=1)
 
-    def forward_features(self, x):
-        """Return unpooled features in (N*M, C, T, V) order."""
+    def forward_features(self, x, *, tap_block=None):
+        """Optionally return the per-frame joint mean at a one-based block index."""
+        if tap_block is not None and not 1 <= tap_block <= len(self.st_gcn_networks):
+            raise ValueError(f"Invalid ST-GCN block: {tap_block}")
 
         # data normalization
         N, C, T, V, M = x.size()
@@ -78,10 +80,14 @@ class Model(nn.Module):
         x = x.permute(0, 1, 3, 4, 2).contiguous()
         x = x.view(N * M, C, T, V)
 
-        # forwad
-        for gcn, importance in zip(self.st_gcn_networks, self.edge_importance):
+        layers = zip(self.st_gcn_networks, self.edge_importance)
+        for index, (gcn, importance) in enumerate(layers, start=1):
             x, _ = gcn(x, self.A * importance)
+            if index == tap_block:
+                temporal = x.mean(-1)
 
+        if tap_block is not None:
+            return x, temporal
         return x
 
     def forward(self, x):
