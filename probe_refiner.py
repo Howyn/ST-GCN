@@ -103,8 +103,15 @@ def fit(cache, variant, args, epochs):
     return net.eval()
 
 
+def apply_correction(x, refined, alpha):
+    """Scale only the learned correction. Keep the original endpoint exact."""
+    if not 0 <= alpha <= 1:
+        raise ValueError("Correction strength must be in [0, 1]")
+    return refined if alpha == 1 else torch.lerp(x, refined, alpha)
+
+
 @torch.no_grad()
-def evaluate(model, nets, samples, args):
+def evaluate(model, nets, samples, args, *, alpha=1.0):
     loader = DataLoader(ProbeClips(samples, args.seed, False), batch_size=4, num_workers=args.workers)
     labels, predictions = [], {k: [] for k in nets}
     errors = {k: [] for k in nets}
@@ -116,7 +123,7 @@ def evaluate(model, nets, samples, args):
         reference = inputs[:, :1].expand_as(inputs).flatten(0, 1)
         support = x.ne(0).any(1) & reference.ne(0).any(1)
         for key, net in nets.items():
-            refined = x if net is None else net.refine(x)
+            refined = x if net is None else apply_correction(x, net.refine(x), alpha)
             logits = model(refined)
             if not torch.isfinite(logits).all():
                 raise ValueError(f"Non-finite {key} logits")
