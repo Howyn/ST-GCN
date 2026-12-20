@@ -176,6 +176,19 @@ class OnlineTests(unittest.TestCase):
                 evaluate.assert_called_once()
             self.assertEqual(digest, online_ntu60.sha256(checkpoint))
 
+    def test_paired_development_uses_same_eligible_samples(self):
+        dev = [(Path(str(i)), i) for i in range(4)]
+        conv = {"predictions": {c: {"frame_32": [0, 0, 0, -1], "full": [0, 0, 0, 3]} for c in CONDITIONS}}
+        mamba = {"predictions": {c: {"frame_32": [1, 1, 2, -1], "full": [1, 1, 2, 3]} for c in CONDITIONS}}
+        report = online_ntu60.compare_development(conv, mamba, dev, CONDITIONS)
+        point = report["frame_32"]["by_condition"]["clean"]
+        self.assertEqual((point["total"], point["mamba_only_correct"], point["conv_only_correct"]), (3, 2, 1))
+        self.assertAlmostEqual(report["frame_32"]["corrupted_macro_delta_pp"], 100 / 3)
+        self.assertEqual(report["full"]["corrupted_macro_delta_pp"], 25)
+        mamba["predictions"]["clean"]["frame_32"][-1] = 3
+        with self.assertRaisesRegex(ValueError, "sample alignment"):
+            online_ntu60.compare_development(conv, mamba, dev, CONDITIONS)
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA unavailable")
     def test_cuda_default_width_stream_and_training_step(self):
         clip = self.clip[:1].to("cuda")

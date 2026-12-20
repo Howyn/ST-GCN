@@ -94,3 +94,19 @@ OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -u online_ntu60.py develop \
 原目录 `dev_2026_centered_conv` 曾在未产生权重的状态下挡住重试，因此这里使用新的目录。相同提交和配置下可以重跑该命令。若某组已有完整权重和开发报告，直接复用。只有权重时补跑开发评估。训练在最终权重产生之前中断时，该组从初始种子重训。
 
 比较第 32 帧及完整序列准确率、预测类别分布、替换成固定坐标时的预测变化，以及受扰输入的 logit 变化。只有恢复出可用的基线后，再做同一输入表示的卷积／Mamba 配对开发实验。
+
+### 中心化卷积结果与配对开发
+
+首轮输入与中心化输入在同一 1,200 条开发片段上评估。第 32 帧干净 Top-1 从 3.08% 升到 6.83%，三种扰动等权均值从 3.00% 升到 6.14%。完整序列干净 Top-1 从 7.25% 升到 16.17%，扰动均值从 7.39% 升到 15.28%。中心化模型在 240 条诊断开发片段上，第 32 帧和完整端点分别预测到 11 和 26 类。固定坐标输入令第 32 帧的 233 条、完整端点的 218 条预测改变。两轮固定坐标构造不同，旧轮用所有关节相同的常数，新轮用各关节不同的固定几何。准确率仍偏低，这一轮支持继续做开发筛选。
+
+复用已完成的中心化卷积参考，只拟合中心化 Mamba。入口校验参考坐标、数据和训练配置，记录参考清单、权重和报告的 SHA-256。结果目录下的 `paired_dev.json` 给出第 32 帧和完整端点的等权扰动差、逐条件净变化、各组独自答对数和开销。主比较仍为第 32 帧的三种扰动等权均值。两份单模型运行均用于开发，正式测试暂缓。
+
+```bash
+cd /root/autodl-tmp/ST-GCN-online &&
+git fetch https://gh-proxy.com/https://github.com/Howyn/ST-GCN.git refs/heads/codex/online-stgcn-mamba &&
+git switch --detach FETCH_HEAD &&
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -u online_ntu60.py develop \
+  --device cuda --bf16 --workers 4 --variants mamba --coordinates centered --resume \
+  --match-development work_dir/online_stgcn_mamba/dev_2026_centered_conv_retry/protocol.json \
+  --run work_dir/online_stgcn_mamba/dev_2026_centered_mamba
+```

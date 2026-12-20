@@ -277,7 +277,7 @@ def records(samples):
 
 
 def match_development(path, protocol, train, dev):
-    """Match the first run's data and settings before a coordinate-only comparison."""
+    """Match the reference fit/dev data and training recipe."""
     reference = read_json(path)
     for key in ("seed", "dev_subjects", "conditions", "ratios", "fixed_frames", "period", "gap",
                 "gaussian_std_m", "epochs", "batch", "lr", "clean_train", "bf16",
@@ -287,6 +287,33 @@ def match_development(path, protocol, train, dev):
     for name, samples in (("train", train), ("dev", dev)):
         if reference[name] != [[sample, label] for sample, label in records(samples)]:
             raise ValueError(f"Development reference differs in the {name} sample list")
+    return reference["protocol"]
+
+
+def compare_development(conv, mamba, dev, conditions):
+    labels = np.array([label for _, label in dev])
+    points = ("frame_32", "full")
+    result = {}
+    for point in points:
+        metrics = {}
+        for condition in conditions:
+            a = np.asarray(conv["predictions"][condition][point])
+            b = np.asarray(mamba["predictions"][condition][point])
+            if a.shape != labels.shape or b.shape != labels.shape or not np.array_equal(a >= 0, b >= 0):
+                raise ValueError(f"Development predictions differ in sample alignment for {condition}/{point}")
+            valid = a >= 0
+            a_correct, b_correct = a[valid] == labels[valid], b[valid] == labels[valid]
+            wins = int((~a_correct & b_correct).sum())
+            losses = int((a_correct & ~b_correct).sum())
+            total = int(valid.sum())
+            metrics[condition] = dict(total=total, conv_correct=int(a_correct.sum()),
+                                      mamba_correct=int(b_correct.sum()), mamba_only_correct=wins,
+                                      conv_only_correct=losses,
+                                      delta_pp=100 * (wins - losses) / total if total else None)
+        deltas = [metrics[condition]["delta_pp"] for condition in conditions if condition != "clean"]
+        result[point] = dict(by_condition=metrics, corrupted_macro_delta_pp=(
+            sum(deltas) / len(deltas) if all(delta is not None for delta in deltas) else None))
+    return result
 
 
 @contextmanager
@@ -356,9 +383,18 @@ def develop(args):
                     clean_train=args.clean_train, bf16=args.bf16, test_ids_sha256=TEST_IDS_SHA256,
                     torch=str(torch.__version__), numpy=np.__version__, training_device=args.device,
                     training_gpu=torch.cuda.get_device_name() if args.device == "cuda" else None)
+    conv_report = None
     if args.match_development:
-        match_development(args.match_development, protocol, train, dev)
+        reference = match_development(args.match_development, protocol, train, dev)
         protocol["reference_manifest_sha256"] = sha256(args.match_development)
+        if args.variants == ["mamba"]:
+            if "conv" not in reference["variants"] or reference.get("coordinates", "legacy") != args.coordinates:
+                raise ValueError("A Mamba-only run requires a convolutional reference with the same coordinates")
+            files = [args.match_development.parent / name for name in ("conv.pt", "conv_dev.json")]
+            if not all(path.is_file() for path in files):
+                raise ValueError("The convolutional reference needs both conv.pt and conv_dev.json")
+            protocol["conv_reference_sha256"] = {path.name: sha256(path) for path in files}
+            conv_report = read_json(files[1])
     try:
         args.run.mkdir(parents=True, exist_ok=args.resume)
     except FileExistsError:
@@ -366,6 +402,13 @@ def develop(args):
                          "or choose a new --run path.") from None
     with development_lock(args.run):
         run_development(args, protocol, train, dev)
+        if conv_report is not None:
+            mamba_report = read_json(args.run / "mamba_dev.json")
+            comparison = compare_development(conv_report, mamba_report, dev, CONDITIONS)
+            write_json(args.run / "paired_dev.json", dict(endpoints=comparison,
+                       inference_cost={"conv": conv_report["inference_cost"],
+                                       "mamba": mamba_report["inference_cost"]}))
+            print(f"paired dev {json.dumps(comparison)}", flush=True)
 
 
 def lock_or_test(args):
@@ -373,7 +416,7 @@ def lock_or_test(args):
     manifest = read_json(manifest_path)
     protocol = manifest["protocol"]
     if not {"conv", "mamba"} <= set(protocol["variants"]):
-        raise ValueError("A baseline-only development run cannot be locked or tested")
+        raise ValueError("A single-model development run cannot be locked or tested")
     if protocol["commit"] != revision():
         raise ValueError("Use the exact committed code from development")
     files = [manifest_path]
@@ -444,9 +487,12 @@ def main():
     if args.stage == "develop":
         if args.epochs < 1 or min(args.train_per_class, args.dev_per_class) < 0 or args.lr <= 0:
             parser.error("Expected positive epochs and learning rate, and nonnegative split caps")
-        if len(args.variants) != len(set(args.variants)) or (
-                args.variants != ["conv"] and not {"conv", "mamba"} <= set(args.variants)):
-            parser.error("Use conv alone for development or use conv and mamba, optionally adding gru")
+        variants = set(args.variants)
+        allowed = ({"conv"}, {"mamba"}, {"conv", "mamba"}, {"conv", "mamba", "gru"})
+        if len(variants) != len(args.variants) or variants not in allowed:
+            parser.error("Use conv or mamba alone for development, or both with optional gru")
+        if args.variants == ["mamba"] and not args.match_development:
+            parser.error("A Mamba-only run requires --match-development pointing to the convolutional reference")
         if args.bf16 and (args.device != "cuda" or not torch.cuda.is_bf16_supported()):
             parser.error("--bf16 requires a CUDA GPU with bfloat16 support")
         try:
