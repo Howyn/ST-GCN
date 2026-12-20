@@ -23,6 +23,17 @@ TEST_SIZE = 16487
 # SHA256 of sorted NTU60 X-Sub test IDs, joined by LF without a trailing LF.
 TEST_IDS_SHA256 = "14ff88fb5dfb5799498e468c201089d5b38ac75061e6743900486d6e932f846d"
 PILOT = {"gaussian_std_m": 0.02, "joint_probability": 0.2, "frame_probability": 0.2}
+PROTOCOLS = {
+    "clean": {"kind": "clean"},
+    "gaussian": {"kind": "gaussian", "std_m": PILOT["gaussian_std_m"]},
+    "joint_zero20": {"kind": "joint", "probability": PILOT["joint_probability"], "fill": "zero"},
+    "joint_mean20": {"kind": "joint", "probability": 0.2, "fill": "visible_mean"},
+    "joint_mean10": {"kind": "joint", "probability": 0.1, "fill": "visible_mean"},
+    "frame_zero20": {"kind": "frame", "probability": PILOT["frame_probability"], "fill": "zero"},
+    "frame_hold20": {"kind": "frame", "probability": 0.2, "fill": "previous"},
+}
+# Preserve the original --pilot CLI, saved keys and random streams.
+LEGACY = {"joint": "joint_zero20", "frame": "frame_zero20"}
 
 
 def checkpoint(path):
@@ -111,22 +122,54 @@ def read_xyz(path):
     return x
 
 
+def fill_visible_mean(x, valid, mask):
+    """Replace masked XYZ by the visible centroid per frame and person."""
+    out = x.copy()
+    out[:, mask] = 0
+    count = (valid & ~mask).sum(axis=1, keepdims=True)  # T,1,M
+    # An entirely hidden person stays zero, never borrow the other person's joints.
+    center = out.sum(axis=2, keepdims=True) / np.maximum(count, 1)
+    np.copyto(out, center, where=mask[None], casting="same_kind")
+    return out
+
+
+def hold_frames(x, present, mask):
+    """Repeat a complete observed frame, including both body slots."""
+    out = x.copy()
+    observed = np.flatnonzero(present & ~mask)
+    if not observed.size:
+        out[:, mask] = 0
+        return out
+    # For a leading gap only, use the first following observation.
+    previous = np.searchsorted(observed, np.flatnonzero(mask)) - 1
+    out[:, mask] = x[:, observed[np.maximum(previous, 0)]]
+    return out
+
+
 def perturb(x, name, condition, seed):
-    # The mask depends only on the clip ID, condition and seed, never loader order.
-    key = f"{seed}/{name}/{condition}".encode()
+    spec = PROTOCOLS[LEGACY.get(condition, condition)]
+    kind = spec["kind"]
+    # Share the original random draws across fills and nested severity levels.
+    key = f"{seed}/{name}/{kind}".encode()
     rng = np.random.default_rng(int.from_bytes(hashlib.sha256(key).digest()[:8], "little"))
     valid = np.any(x != 0, axis=0)  # T,V,M
-    out = x.copy()
-    if condition == "gaussian":
-        out[:, valid] += rng.normal(0, PILOT["gaussian_std_m"], (3, valid.sum()))
-    elif condition == "joint":
-        mask = valid & (rng.random(valid.shape) < PILOT["joint_probability"])
-        out[:, mask] = 0
-    elif condition == "frame":
-        mask = valid.any(axis=(1, 2)) & (rng.random(len(valid)) < PILOT["frame_probability"])
-        out[:, mask] = 0  # same missing frame for both people
+    if kind == "gaussian":
+        out = x.copy()
+        out[:, valid] += rng.normal(0, spec["std_m"], (3, valid.sum()))
+        return out
+    if kind == "joint":
+        mask = valid & (rng.random(valid.shape) < spec["probability"])
+        if spec["fill"] == "visible_mean":
+            return fill_visible_mean(x, valid, mask)
+    elif kind == "frame":
+        present = valid.any(axis=(1, 2))
+        mask = present & (rng.random(len(valid)) < spec["probability"])
+        if spec["fill"] == "previous":
+            return hold_frames(x, present, mask)
     else:
         raise ValueError(condition)
+    out = x.copy()
+    out[:, mask] = 0
     return out
 
 
@@ -163,17 +206,21 @@ def evaluate(model, dataset, args):
                 raise ValueError(f"Non-finite logits in {name} at batch {step}")
             results[name].extend(logits.argmax(1).cpu().tolist())
         if step == 0 or (step + 1) % 50 == 0:
-            print(f"Evaluated {len(results['clean'])}/{len(dataset)}", flush=True)
+            print(f"Evaluated {len(results[dataset.conditions[0]])}/{len(dataset)}", flush=True)
     labels = np.array([label for _, label in dataset.samples])
     top1 = {name: 100 * float(np.mean(np.array(pred) == labels)) for name, pred in results.items()}
     report = dict(n=len(dataset), seed=args.seed, sha256=SHA256, top1_pct=top1,
                   split_sha256=TEST_IDS_SHA256,
                   torch=str(torch.__version__), numpy=np.__version__, device=args.device)
+    report["protocols"] = {k: PROTOCOLS[LEGACY.get(k, k)] for k in results}
+    if "clean" in top1:
+        report["drop_pp"] = {k: top1["clean"] - v for k, v in top1.items() if k != "clean"}
     if args.pilot:
         mean = sum(top1[k] for k in ("gaussian", "joint", "frame")) / 3
         report.update(pilot=PILOT, mean_corrupted_pct=mean, mean_drop_pp=top1["clean"] - mean)
     print(json.dumps(report, indent=2))
-    output = args.output / f"{'pilot' if args.pilot else 'clean'}_{len(dataset)}_seed{args.seed}.json"
+    tag = "pilot" if args.pilot else "_".join(dataset.conditions)
+    output = args.output / f"{tag}_{len(dataset)}_seed{args.seed}.json"
     output.parent.mkdir(parents=True, exist_ok=True)
     report.update(ids=[p.stem for p, _ in dataset.samples], labels=labels.tolist(), predictions=results)
     output.write_text(json.dumps(report) + "\n")
@@ -190,8 +237,13 @@ def main():
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cuda")
-    parser.add_argument("--pilot", action="store_true", help="Also run three pilot perturbations")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--pilot", action="store_true", help="Legacy pilot with zero filling")
+    selection.add_argument("--conditions", nargs="+", choices=list(PROTOCOLS),
+                           help="Evaluate only the specified conditions (default: clean)")
     args = parser.parse_args()
+    if args.conditions and len(set(args.conditions)) != len(args.conditions):
+        parser.error("Duplicate conditions")
     if not 0 <= args.limit <= TEST_SIZE:
         parser.error("Invalid sample limit")
     if args.device == "cuda" and not torch.cuda.is_available():
@@ -200,7 +252,8 @@ def main():
     if args.limit:
         indices = np.random.default_rng(args.seed).permutation(len(samples))[:args.limit]
         samples = [samples[i] for i in indices]
-    conditions = ["clean", "gaussian", "joint", "frame"] if args.pilot else ["clean"]
+    conditions = (["clean", "gaussian", "joint", "frame"] if args.pilot
+                  else args.conditions or ["clean"])
     print(f"n={len(samples)} seed={args.seed} conditions={conditions} device={args.device}")
     model = load_model(args.weights).to(args.device)
     dataset = Skeletons(samples, conditions, args.seed)
