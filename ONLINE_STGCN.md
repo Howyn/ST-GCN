@@ -131,3 +131,19 @@ OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -u online_ntu60.py develop \
   --device cuda --bf16 --workers 4 --variants conv --coordinates centered \
   --epochs 18 --resume --run work_dir/online_stgcn_mamba/dev_2026_centered_conv_e18
 ```
+
+### 训练预算检查与 18 轮配对
+
+在同一中心化卷积方案中延长训练后，第 32 帧干净 Top-1 从 6.83% 升至 16.17%，三种扰动等权均值从 6.14% 升至 14.00%。完整序列干净 Top-1 从 16.17% 升至 31.42%，扰动均值从 15.28% 升至 28.75%。逐帧 P95 分别为 5.64 和 5.49 ms。两次性能测量使用同一推理结构，记录为实测波动。
+
+下一组只训练 18 轮 Mamba，复用 `dev_2026_centered_conv_e18` 的卷积权重和开发预测。以第 32 帧的扰动等权均值 **14.00%** 为参照，同时查看完整序列和逐条件差值。在同一提交 `6d61d80` 运行。
+
+```bash
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -u online_ntu60.py develop \
+  --device cuda --bf16 --workers 4 --variants mamba --coordinates centered \
+  --epochs 18 --resume \
+  --match-development work_dir/online_stgcn_mamba/dev_2026_centered_conv_e18/protocol.json \
+  --run work_dir/online_stgcn_mamba/dev_2026_centered_mamba_e18
+```
+
+结果为 `dev_2026_centered_mamba_e18/paired_dev.json`，后续实验决策依据该开发报告。
