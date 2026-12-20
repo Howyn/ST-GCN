@@ -15,6 +15,11 @@ from probe_data import CONDITIONS, ProbeClips
 from probe_refiner import apply_correction
 
 
+BILATERAL_SPEC = dict(name="temporal_bilateral", window=5, time_sigma_frames=TIME_SIGMA,
+                      range_multiplier=RANGE_MULTIPLIER, scale="per_slot_median_abs_second_difference",
+                      valid_windows_only=True, position="after_repair")
+
+
 def summarize(predictions, labels):
     y = torch.as_tensor(labels)[:, None]
     hits = {k: torch.as_tensor(v).eq(y) for k, v in predictions.items()}
@@ -30,7 +35,7 @@ def summarize(predictions, labels):
         comparisons[name] = dict(zip(CONDITIONS, change.tolist()),
                                  mean_corrupted=change[1:].mean().item())
 
-    # Use counts for inclusive thresholds. Only the development split is screened.
+    # Use counts for inclusive thresholds on either split.
     n = len(labels)
     clean, noise, joint = (CONDITIONS.index(k) for k in ("clean", "gaussian", "joint_block20"))
 
@@ -47,6 +52,35 @@ def summarize(predictions, labels):
     return dict(n=n, dev_pct=scores, ab_minus_pp=comparisons, checks=checks, passed=all(checks.values()))
 
 
+def predict_filtered(model, refiner, inputs, alpha, filter_fn, cached=None, move_sums=None):
+    """Common forward pass for screening and testing. Cached rows replace classification only."""
+    x = inputs.flatten(0, 1)
+    a = apply_correction(x, refiner.refine(x), alpha)
+    variants = {"frozen": x, "a": a, "b": filter_fn(x), "ab": filter_fn(a)}
+    # Only the metrics below can see the corresponding clean reference.
+    reference = inputs[:, :1].expand_as(inputs).flatten(0, 1)
+    support = x.ne(0).any(1) & reference.ne(0).any(1)
+    counts = support.flatten(1).sum(1).clamp_min(1)
+
+    def distance(left, right):
+        dist = (left - right).norm(dim=1)
+        err = (dist * support).flatten(1).sum(1) / counts
+        return err.view(len(inputs), -1)
+
+    if move_sums is not None:
+        for name, source in (("b", x), ("ab", a)):
+            move_sums[name] += distance(variants[name], source).double().sum(0).cpu() * 1000
+    for name, view in variants.items():
+        if cached is not None and name in ("frozen", "a"):
+            pred = cached[name]
+        else:
+            logits = model(view)
+            if not torch.isfinite(logits).all():
+                raise ValueError(f"Non-finite {name} logits")
+            pred = logits.argmax(1).view(len(inputs), -1).cpu()
+        yield name, pred, distance(view, reference).cpu()
+
+
 @torch.no_grad()
 def screen(model, refiner, dev, args, calibration, alpha, filter_fn=smooth_tracks):
     loader = DataLoader(ProbeClips(dev, args.seed, False), batch_size=4, num_workers=args.workers)
@@ -58,32 +92,15 @@ def screen(model, refiner, dev, args, calibration, alpha, filter_fn=smooth_track
         if labels.tolist() != calibration["labels"][start:start + len(labels)]:
             raise ValueError(f"Calibration labels mismatch at batch {step}")
         inputs = batch.to(args.device)
-        x = inputs.flatten(0, 1)
-        a = apply_correction(x, refiner.refine(x), alpha)
-        variants = {"frozen": x, "a": a, "b": filter_fn(x), "ab": filter_fn(a)}
-        # The clean view is used as a reference only after all transforms are complete.
-        reference = inputs[:, :1].expand_as(inputs).flatten(0, 1)
-        support = x.ne(0).any(1) & reference.ne(0).any(1)
-        counts = support.flatten(1).sum(1).clamp_min(1)
-
-        def sum_mm(left, right):
-            dist = (left - right).norm(dim=1)
-            err = (dist * support).flatten(1).sum(1) / counts
-            return err.view(len(labels), -1).double().sum(0).cpu() * 1000
-
-        move_sums["b"] += sum_mm(variants["b"], x)
-        move_sums["ab"] += sum_mm(variants["ab"], a)
-        for name, view in variants.items():
-            logits = model(view)
-            if not torch.isfinite(logits).all():
-                raise ValueError(f"Non-finite {name} logits at batch {step}")
-            pred = logits.argmax(1).view(len(labels), -1).cpu().tolist()
+        for name, prediction, err in predict_filtered(model, refiner, inputs, alpha, filter_fn,
+                                                      move_sums=move_sums):
+            pred = prediction.tolist()
             if name in ("frozen", "a"):
                 previous = calibration["predictions"]["mamba" if name == "a" else "frozen"]
                 if pred != previous[start:start + len(labels)]:
                     raise ValueError(f"Calibration replay mismatch: {name}, batch {step}")
             preds[name].extend(pred)
-            error_sums[name] += sum_mm(view, reference)
+            error_sums[name] += err.double().sum(0) * 1000
         if (step + 1) % 50 == 0 or step + 1 == len(loader):
             print(f"Dev {len(preds['ab'])}/{len(dev)}", flush=True)
 
@@ -112,10 +129,7 @@ def main():
     model = load_model(args.weights).to(args.device).requires_grad_(False)
     filter_fn, spec = smooth_tracks, "SG(5,2) after repair, valid windows only"
     if args.filter == "bilateral":
-        filter_fn = bilateral_tracks
-        spec = dict(name="temporal_bilateral", window=5, time_sigma_frames=TIME_SIGMA,
-                    range_multiplier=RANGE_MULTIPLIER, scale="per_slot_median_abs_second_difference",
-                    valid_windows_only=True, position="after_repair")
+        filter_fn, spec = bilateral_tracks, BILATERAL_SPEC
     print(f"Development only, n={len(dev)}, seed={args.seed}, alpha={alpha}, filter={spec}")
     summary, preds = screen(model, nets["mamba"], dev, args, calibration, alpha, filter_fn)
     output = args.run / f"{args.filter}_dev.json"

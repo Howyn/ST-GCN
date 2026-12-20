@@ -79,33 +79,44 @@ def write_json(path, data):
     tmp.replace(path)
 
 
-@torch.no_grad()
 def run_test(model, nets, samples, cached, args, manifest):
-    target = args.run / "xsub_test.json"
-    progress = args.run / "xsub_test.partial.json"
-    state = dict(manifest=manifest, done=0, predictions={k: [] for k in nets},
-                 errors_m={k: [] for k in nets})
+    def predict(batch, pos):
+        saved = cached[pos:pos + len(batch)] if cached is not None else None
+        return predict_views(model, nets, batch, manifest["alpha"], cached_frozen=saved)
+
+    return evaluate_split(args, samples, manifest, "xsub_test", tuple(nets), predict, summarize)
+
+
+@torch.no_grad()
+def evaluate_split(args, samples, manifest, stem, variants, predict, summarize_fn):
+    """Run paired views in fixed order with separate resumable files for each experiment."""
+    target = args.run / f"{stem}.json"
+    progress = args.run / f"{stem}.partial.json"
+    state = dict(manifest=manifest, done=0, predictions={k: [] for k in variants},
+                 errors_m={k: [] for k in variants})
     for file in (target, progress):
         if file.exists():
             state = json.loads(file.read_text())
             if state["manifest"] != manifest:
                 raise ValueError(f"Run settings changed. Keep the previous results separate: {file}")
-            if file == target:
-                print(f"Already completed: {target}")
-                return state
-            print(f"Resuming {state['done']}/{len(samples)}")
             break
     start = state["done"]
     if not 0 <= start <= len(samples) or any(
-            len(state[field][key]) != start for field in ("predictions", "errors_m") for key in nets):
-        raise ValueError(f"Inconsistent progress in {progress}")
+            len(state[field][key]) != start for field in ("predictions", "errors_m") for key in variants):
+        raise ValueError(f"Inconsistent progress for {stem}")
+    if target.exists():
+        if (start != len(samples) or state["ids"] != [p.stem for p, _ in samples]
+                or state["labels"] != [y for _, y in samples]):
+            raise ValueError(f"Inconsistent completed result in {target}")
+        print(f"Already completed: {target}")
+        return state
+    if start:
+        print(f"Resuming {start}/{len(samples)}")
     loader = DataLoader(ProbeClips(samples[start:], args.seed, False), batch_size=4,
                         num_workers=args.workers, pin_memory=args.device == "cuda")
     for batch, _ in loader:
         pos = state["done"]
-        saved = cached[pos:pos + len(batch)] if cached is not None else None
-        for key, pred, err in predict_views(model, nets, batch.to(args.device, non_blocking=True),
-                                             manifest["alpha"], cached_frozen=saved):
+        for key, pred, err in predict(batch.to(args.device, non_blocking=True), pos):
             state["predictions"][key].extend(pred.tolist())
             state["errors_m"][key].extend(err.tolist())
         state["done"] += len(batch)
@@ -114,15 +125,15 @@ def run_test(model, nets, samples, cached, args, manifest):
             print(f"X-Sub {state['done']}/{len(samples)}", flush=True)
     labels = [y for _, y in samples]
     preds = state["predictions"]
-    state.update(ids=[p.stem for p, _ in samples], labels=labels, summary=summarize(preds, labels))
+    state.update(ids=[p.stem for p, _ in samples], labels=labels, summary=summarize_fn(preds, labels))
     state["summary"]["mean_joint_error_mm"] = {
         k: dict(zip(CONDITIONS, (1000 * np.mean(v, axis=0)).tolist()))
         for k, v in state["errors_m"].items()}
     # The exploratory 600 clips were drawn by ntu60_eval.py with seed 2026.
     keep = np.random.default_rng(2026).permutation(len(samples))[600:]
     if keep.size:
-        state["excluding_pilot"] = summarize({k: np.asarray(v)[keep] for k, v in preds.items()},
-                                             np.asarray(labels)[keep])
+        state["excluding_pilot"] = summarize_fn({k: np.asarray(v)[keep] for k, v in preds.items()},
+                                                np.asarray(labels)[keep])
     write_json(target, state)
     print(f"Saved {target}")
     return state
