@@ -138,3 +138,41 @@ OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -u eval_refiner.py --workers 4
 运行前检查开发记录，回放首批 4 条开发片段的全部条件。原基线两份 JSON 的样本编号、标签、权重、划分、种子、协议和预测准确率均匹配时复用逐样本预测。文件缺失时重新推理冻结骨干。检查发现不匹配时会停止，查明原因后可用 `--recompute-frozen` 同批回算。
 
 在 `work_dir/refiner_probe/screen_2026/` 下每 400 条更新 `xsub_test.partial.json`。相同命令可以续跑。完成后读取 `xsub_test.json` 的 `summary` 查看主结果，`excluding_pilot` 另列剔除协议探索 600 条后的 15,887 条结果。这是同一轮测试的敏感性分析，不能当作独立重复实验。原始基线和开发集文件保留。
+
+### 模块 A 全量结果
+
+AutoDL 在提交 `391d762` 上完成 16,487 条 X-Sub 测试，基线记录核验和开发首批回放通过。固定种子 2026、修正系数 0.50。Top-1 单位为 %，末列为各自 Clean 减去三种扰动的等权均值，单位为百分点。
+
+| 模型 | Clean | Gaussian | Joint block | Frame block | 三种扰动均值 | 平均下降 |
+|---|---:|---:|---:|---:|---:|---:|
+| 冻结 ST-GCN | 81.58 | 59.75 | 43.79 | 69.07 | 57.534 | 24.05 |
+| ST-GCN + Reset | 81.01 | 65.75 | 42.39 | 69.29 | 59.146 | 21.86 |
+| ST-GCN + A | 81.28 | 63.55 | 52.08 | 70.22 | 61.950 | 19.33 |
+
+A 相对冻结骨干的 Clean 降低 0.303 个百分点，受扰均值提高 4.416 个百分点。相对 Reset 的受扰均值提高 2.804 个百分点，三项分别净多答对 −364、1,598、153 次。排除早期 600 条后，两项受扰均值增益分别为 4.429 和 2.795 个百分点。按原标准保留 A。当前证据来自单一种子，主要优势集中于连续关节遮挡。该条件下坐标误差从 81.88 降至 61.23 mm，连续缺帧时则从 16.94 升至 20.14 mm，后者只能报告识别精度的改善。
+
+## 模块 B 开发集筛选
+
+在内部开发集和全量测试上，A 的 Gaussian 准确率分别低于 Reset 3.17、2.21 个百分点。全量结果已知，后续 B 的方案选择需要如实说明这一点。先检验局部平滑能否补足 A 的降噪能力，同时保留其连续关节遮挡优势。
+
+| 候选 | 接入与成本 | 主要风险 |
+|---|---|---|
+| [Savitzky–Golay](https://pubs.acs.org/doi/10.1021/ac60214a047) · [SciPy 参考实现](https://github.com/scipy/scipy/blob/main/scipy/signal/_savitzky_golay.py) | 逐坐标五帧局部二次拟合，固定系数，可并行，无需训练 | 快速动作细节可能被抹平，突变边界可能过冲 |
+| [1€ Filter](https://gery.casiez.net/1euro/) · [作者实现](https://github.com/casiez/OneEuroFilter/blob/main/python/OneEuroFilter/OneEuroFilter.py) | 按速度调整低通截止频率，逐帧递推，无需训练 | 需设定采样频率、截止频率和速度系数，可能滞后 |
+| [SmoothNet](https://arxiv.org/abs/2112.13715) · [作者实现](https://github.com/cure-lab/SmoothNet/blob/main/lib/models/smoothnet.py) | 学习姿态序列的时间平滑，需适配窗口和权重，成本较高 | 与 A 的轨迹修复功能重叠，预训练权重迁移效果未知 |
+
+首轮采用 Savitzky–Golay。A 先以原配置修正输入，B 接在修正后、冻结 ST-GCN 之前，避免改变 A 所见的输入分布。B 在同一关节与人物槽位内，使用核 `[-3, 12, 17, 12, -3] / 35`。仅处理五帧均有观测的中心帧。全零关节、短段及有效段首尾各两帧原样保留。均值或前帧填充产生的非零点照常参与，不向模块传递扰动类型、干净参考或真实掩码。PyTorch 实现位于 `net/sg_filter.py`，无需安装 SciPy。
+
+```bash
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -u probe_sg.py --workers 4
+```
+
+脚本只使用原 1,200 条内部开发样本。冻结所有权重，每批 4 条、每条 4 种条件。逐样本核对原版和 A 的校准预测，比较原版、A、B、A+B 四组。结果另存至 `work_dir/refiner_probe/screen_2026/sg5_dev.json`。
+
+本轮预设筛选标准如下，全部满足才考虑保留 B。
+
+- A+B 相对 A 和 B 的三种扰动均值均至少提高 0.5 个百分点，即各净增至少 18 次正确预测。
+- A+B 的 Gaussian 准确率高于 A，Joint block 相对 A 下降不超过 1 个百分点。
+- A+B 的 Clean 相对原版下降不超过 1 个百分点。
+
+若失败，先检查回放和分条件差值。若仅局部平滑损伤动作细节，考虑速度自适应滤波。若 B 单独已达到组合效果，记录缺乏互补性的结果。此时暂停组合的全量测试，避免在测试集上反复选参数。

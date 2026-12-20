@@ -1,0 +1,116 @@
+"""Screen a fixed SG(5, 2) filter with and without the calibrated Mamba refiner."""
+import argparse
+import json
+from pathlib import Path
+
+import torch
+from torch.utils.data import DataLoader
+
+from calibrate_refiner import load_run
+from eval_refiner import check_calibration, write_json
+from net.sg_filter import smooth_tracks
+from ntu60_eval import RAW, ROOT, WEIGHTS, load_model
+from probe_data import CONDITIONS, ProbeClips
+from probe_refiner import apply_correction
+
+
+def summarize(predictions, labels):
+    y = torch.as_tensor(labels)[:, None]
+    hits = {k: torch.as_tensor(v).eq(y) for k, v in predictions.items()}
+    scores = {}
+    for k, h in hits.items():
+        pct = h.double().mean(0) * 100
+        scores[k] = dict(zip(CONDITIONS, pct.tolist()), mean_corrupted=pct[1:].mean().item())
+
+    comparisons = {}
+    for name in ("frozen", "a", "b"):
+        diff = hits["ab"].long() - hits[name].long()
+        change = diff.double().mean(0) * 100
+        comparisons[name] = dict(zip(CONDITIONS, change.tolist()),
+                                 mean_corrupted=change[1:].mean().item())
+
+    # Use counts for inclusive thresholds. Only the development split is screened.
+    n = len(labels)
+    clean, noise, joint = (CONDITIONS.index(k) for k in ("clean", "gaussian", "joint_block20"))
+
+    def gain(key, col):
+        return int(hits["ab"][:, col].sum() - hits[key][:, col].sum())
+
+    checks = dict(
+        clean_loss_vs_frozen_le_1pp=gain("frozen", clean) * 100 >= -n,
+        gaussian_gain_vs_a=gain("a", noise) > 0,
+        joint_loss_vs_a_le_1pp=gain("a", joint) * 100 >= -n,
+        mean_gain_vs_a_ge_half_pp=gain("a", slice(1, None)) * 200 >= n * 3,
+        mean_gain_vs_b_ge_half_pp=gain("b", slice(1, None)) * 200 >= n * 3,
+    )
+    return dict(n=n, dev_pct=scores, ab_minus_pp=comparisons, checks=checks, passed=all(checks.values()))
+
+
+@torch.no_grad()
+def screen(model, refiner, dev, args, calibration, alpha):
+    loader = DataLoader(ProbeClips(dev, args.seed, False), batch_size=4, num_workers=args.workers)
+    preds = {key: [] for key in ("frozen", "a", "b", "ab")}
+    error_sums = {key: torch.zeros(len(CONDITIONS), dtype=torch.float64) for key in preds}
+    for step, (batch, labels) in enumerate(loader):
+        start = len(preds["frozen"])
+        if labels.tolist() != calibration["labels"][start:start + len(labels)]:
+            raise ValueError(f"Calibration labels mismatch at batch {step}")
+        inputs = batch.to(args.device)
+        x = inputs.flatten(0, 1)
+        a = apply_correction(x, refiner.refine(x), alpha)
+        variants = {"frozen": x, "a": a, "b": smooth_tracks(x), "ab": smooth_tracks(a)}
+        # The clean view is used as a reference only after all transforms are complete.
+        reference = inputs[:, :1].expand_as(inputs).flatten(0, 1)
+        support = x.ne(0).any(1) & reference.ne(0).any(1)
+        for name, view in variants.items():
+            logits = model(view)
+            if not torch.isfinite(logits).all():
+                raise ValueError(f"Non-finite {name} logits at batch {step}")
+            pred = logits.argmax(1).view(len(labels), -1).cpu().tolist()
+            if name in ("frozen", "a"):
+                previous = calibration["predictions"]["mamba" if name == "a" else "frozen"]
+                if pred != previous[start:start + len(labels)]:
+                    raise ValueError(f"Calibration replay mismatch: {name}, batch {step}")
+            preds[name].extend(pred)
+            dist = (view - reference).norm(dim=1)
+            err = (dist * support).flatten(1).sum(1) / support.flatten(1).sum(1).clamp_min(1)
+            error_sums[name] += err.view(len(labels), -1).double().sum(0).cpu()
+        if (step + 1) % 50 == 0 or step + 1 == len(loader):
+            print(f"Dev {len(preds['ab'])}/{len(dev)}", flush=True)
+
+    summary = summarize(preds, calibration["labels"])
+    summary["mean_joint_error_mm"] = {
+        k: dict(zip(CONDITIONS, (v * 1000 / len(dev)).tolist())) for k, v in error_sums.items()}
+    return summary, preds
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--run", type=Path, default=ROOT / "work_dir/refiner_probe/screen_2026")
+    parser.add_argument("--raw", type=Path, default=RAW)
+    parser.add_argument("--weights", type=Path, default=ROOT / "models" / WEIGHTS)
+    parser.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
+    parser.add_argument("--workers", type=int, default=4)
+    args = parser.parse_args()
+    if args.device == "cuda" and not torch.cuda.is_available():
+        parser.error("CUDA unavailable")
+    torch.backends.cudnn.benchmark = False
+    torch.backends.cudnn.deterministic = True
+    report, dev, nets = load_run(args)
+    calibration = json.loads((args.run / "calibration.json").read_text())
+    alpha = check_calibration(report, calibration)
+    model = load_model(args.weights).to(args.device).requires_grad_(False)
+    print(f"Development only, n={len(dev)}, seed={args.seed}, alpha={alpha}, SG(5, 2)")
+    summary, preds = screen(model, nets["mamba"], dev, args, calibration, alpha)
+    output = args.run / "sg5_dev.json"
+    result = dict(seed=args.seed, alpha=alpha, filter="SG(5,2) after repair, valid windows only",
+                  protocols=report["protocols"], conditions=list(CONDITIONS), weights=report["weights"],
+                  ids=report["dev"], labels=report["labels"], summary=summary, predictions=preds)
+    write_json(output, result)
+    print("Frozen and A replay OK.")
+    print(json.dumps(summary, indent=2))
+    print(f"Saved {output}")
+
+
+if __name__ == "__main__":
+    main()
