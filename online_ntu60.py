@@ -15,7 +15,7 @@ import torch
 from torch.nn import functional as F
 from torch.utils.data import DataLoader, Dataset
 
-from net.online_st_gcn import OnlineSTGCN
+from net.online_st_gcn import OnlineSTGCN, RESIDUAL_SCALE, RESIDUAL_VARIANTS
 from ntu60_eval import RAW, ROOT, TEST_IDS_SHA256, read_xyz, split_samples, test_split
 
 
@@ -23,7 +23,7 @@ DEV_SUBJECTS = (8, 14, 27, 35)
 CONDITIONS = ("clean", "gaussian", "joint_block_zero", "frame_block_zero")
 RATIOS = (25, 50, 75)
 FIXED = (16, 32, 64)
-VARIANTS = ("conv", "mamba", "gru")
+VARIANTS = ("conv", "mamba", "gru", *RESIDUAL_VARIANTS)
 PERIOD, GAP = 60, 12
 GAUSSIAN_STD = 0.02
 
@@ -151,11 +151,17 @@ def train_model(variant, samples, args, protocol):
     coordinates = protocol.get("coordinates", "legacy")
     reference = OnlineSTGCN("conv", coordinates=coordinates).state_dict()
     model = OnlineSTGCN(variant, coordinates=coordinates)
-    model.load_state_dict({k: v for k, v in reference.items()
-                           if variant == "conv" or not k.startswith("blocks.6.temporal.")}, strict=False)
+    shared = {k: v for k, v in reference.items()
+              if variant not in ("mamba", "gru") or not k.startswith("blocks.6.temporal.")}
+    if variant in RESIDUAL_VARIANTS:
+        control = OnlineSTGCN("conv_residual", coordinates=coordinates).state_dict()
+        shared.update({k: v for k, v in control.items()
+                       if k.startswith(("blocks.6.branch.embed.", "blocks.6.branch.project."))})
+    model.load_state_dict(shared, strict=False)
     model.to(args.device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=protocol["lr"], weight_decay=0.01)
     for epoch in range(protocol["epochs"]):
+        started = time.perf_counter()
         epoch_seed = seed_for(protocol["seed"], "epoch", epoch)
         torch.manual_seed(epoch_seed)
         dataset = Clips(samples, protocol["conditions"], protocol["seed"], epoch=epoch,
@@ -177,7 +183,9 @@ def train_model(variant, samples, args, protocol):
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
             optimizer.step()
             total_loss += loss.detach() * len(labels)
-        print(f"{variant} epoch={epoch + 1} loss={total_loss.item() / len(samples):.5f}", flush=True)
+        mean_loss = total_loss.item() / len(samples)
+        print(f"{variant} epoch={epoch + 1} loss={mean_loss:.5f} "
+              f"elapsed_s={time.perf_counter() - started:.1f}", flush=True)
     return model.eval()
 
 
@@ -231,10 +239,12 @@ def benchmark(model, device, *, warmup=32, steps=240):
         elapsed.append(ms)
         if frame_index % model.output_stride == 0:
             fresh.append(ms)
+    branch = model.blocks[6].branch
     return dict(device=torch.cuda.get_device_name() if cuda else "cpu", dtype="float32",
                 batch=1, warmup_calls=warmup, update_calls=steps, first_calls=len(first),
                 parameters=sum(p.numel() for p in model.parameters()),
                 block7_temporal_parameters=sum(p.numel() for p in model.blocks[6].temporal.parameters()),
+                block7_branch_parameters=sum(p.numel() for p in branch.parameters()) if branch else 0,
                 first_output_frame=1, additional_wait_frames=model.wait_frames,
                 new_logits_every_frames=model.output_stride,
                 first_ms_mean=float(np.mean(first)), first_ms_p95=float(np.percentile(first, 95)),
@@ -290,7 +300,7 @@ def match_development(path, protocol, train, dev):
     return reference["protocol"]
 
 
-def compare_development(conv, mamba, dev, conditions):
+def compare_development(conv, mamba, dev, conditions, *, reference="conv", contender="mamba"):
     labels = np.array([label for _, label in dev])
     points = ("frame_32", "full")
     result = {}
@@ -306,10 +316,10 @@ def compare_development(conv, mamba, dev, conditions):
             wins = int((~a_correct & b_correct).sum())
             losses = int((a_correct & ~b_correct).sum())
             total = int(valid.sum())
-            metrics[condition] = dict(total=total, conv_correct=int(a_correct.sum()),
-                                      mamba_correct=int(b_correct.sum()), mamba_only_correct=wins,
-                                      conv_only_correct=losses,
-                                      delta_pp=100 * (wins - losses) / total if total else None)
+            metrics[condition] = {"total": total, f"{reference}_correct": int(a_correct.sum()),
+                                  f"{contender}_correct": int(b_correct.sum()), f"{contender}_only_correct": wins,
+                                  f"{reference}_only_correct": losses,
+                                  "delta_pp": 100 * (wins - losses) / total if total else None}
         deltas = [metrics[condition]["delta_pp"] for condition in conditions if condition != "clean"]
         result[point] = dict(by_condition=metrics, corrupted_macro_delta_pp=(
             sum(deltas) / len(deltas) if all(delta is not None for delta in deltas) else None))
@@ -384,12 +394,15 @@ def develop(args):
                     torch=str(torch.__version__), numpy=np.__version__, training_device=args.device,
                     training_gpu=torch.cuda.get_device_name() if args.device == "cuda" else None)
     conv_report = None
+    residual_pair = set(args.variants) == set(RESIDUAL_VARIANTS)
+    if residual_pair:
+        protocol["residual_scale"] = RESIDUAL_SCALE
     if args.match_development:
         reference = match_development(args.match_development, protocol, train, dev)
         protocol["reference_manifest_sha256"] = sha256(args.match_development)
-        if args.variants == ["mamba"]:
+        if args.variants == ["mamba"] or residual_pair:
             if "conv" not in reference["variants"] or reference.get("coordinates", "legacy") != args.coordinates:
-                raise ValueError("A Mamba-only run requires a convolutional reference with the same coordinates")
+                raise ValueError("This development run requires a convolutional reference with the same coordinates")
             files = [args.match_development.parent / name for name in ("conv.pt", "conv_dev.json")]
             if not all(path.is_file() for path in files):
                 raise ValueError("The convolutional reference needs both conv.pt and conv_dev.json")
@@ -402,7 +415,15 @@ def develop(args):
                          "or choose a new --run path.") from None
     with development_lock(args.run):
         run_development(args, protocol, train, dev)
-        if conv_report is not None:
+        if residual_pair:
+            reports = {"conv": conv_report, **{v: read_json(args.run / f"{v}_dev.json") for v in RESIDUAL_VARIANTS}}
+            pairs = (("conv", "conv_residual"), ("conv", "mamba_residual"), RESIDUAL_VARIANTS)
+            comparisons = {f"{b}_vs_{a}": compare_development(
+                reports[a], reports[b], dev, CONDITIONS, reference=a, contender=b) for a, b in pairs}
+            write_json(args.run / "paired_dev.json", dict(comparisons=comparisons,
+                       inference_cost={v: report["inference_cost"] for v, report in reports.items()}))
+            print(f"paired dev {json.dumps(comparisons)}", flush=True)
+        elif conv_report is not None:
             mamba_report = read_json(args.run / "mamba_dev.json")
             comparison = compare_development(conv_report, mamba_report, dev, CONDITIONS)
             write_json(args.run / "paired_dev.json", dict(endpoints=comparison,
@@ -488,11 +509,12 @@ def main():
         if args.epochs < 1 or min(args.train_per_class, args.dev_per_class) < 0 or args.lr <= 0:
             parser.error("Expected positive epochs and learning rate, and nonnegative split caps")
         variants = set(args.variants)
-        allowed = ({"conv"}, {"mamba"}, {"conv", "mamba"}, {"conv", "mamba", "gru"})
+        allowed = ({"conv"}, {"mamba"}, {"conv", "mamba"}, {"conv", "mamba", "gru"},
+                   set(RESIDUAL_VARIANTS))
         if len(variants) != len(args.variants) or variants not in allowed:
-            parser.error("Use conv or mamba alone for development, or both with optional gru")
-        if args.variants == ["mamba"] and not args.match_development:
-            parser.error("A Mamba-only run requires --match-development pointing to the convolutional reference")
+            parser.error("Use conv, mamba, conv+mamba (optional gru), or conv_residual+mamba_residual")
+        if (variants == {"mamba"} or variants == set(RESIDUAL_VARIANTS)) and not args.match_development:
+            parser.error("This development run requires --match-development pointing to the convolutional reference")
         if args.bf16 and (args.device != "cuda" or not torch.cuda.is_bf16_supported()):
             parser.error("--bf16 requires a CUDA GPU with bfloat16 support")
         try:

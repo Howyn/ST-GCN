@@ -160,3 +160,17 @@ OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -u online_ntu60.py develop \
 | 完整序列，三种扰动等权均值 | 28.75 | 22.75 | −6.00 |
 
 第 32 帧三种扰动下，Mamba 独自答对 137 次，因果卷积独自答对 327 次，净少答对 190 次。完整序列分别为 235 和 451，净少答对 216 次。计数按片段和条件累加。18 轮时两组准确率均高于各自的 6 轮结果，第 32 帧扰动差距扩大。开发结论限于第 7 块完全替换和当前训练配方。停止投入该替换配置的正式测试，保留中心化因果卷积作为在线基线。该轮 Mamba 性能开销记录在 `paired_dev.json` 的 `inference_cost`，终端的配对准确率行未包含该字段。
+
+### 历史残差分支筛选
+
+在第 7 块保留原有的 9 步因果卷积。图卷积后的同一组关节特征进入额外的 32 通道分支，分支输出乘固定系数 0.1 后与原时间卷积输出相加。两组共享骨干、输入投影和输出投影的初始权重。卷积分支使用 4 步因果卷积，新增 12,320 个参数。Mamba 分支使用 4 步局部卷积和 8 维状态，新增 12,384 个参数。两组从同一随机初始化策略出发端到端训练，延续 18 轮参考运行的中心化输入、数据、增强和监督端点。此轮先检验历史分支的作用。
+
+```bash
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -u online_ntu60.py develop \
+  --device cuda --bf16 --workers 4 --variants conv_residual mamba_residual \
+  --coordinates centered --epochs 18 --resume \
+  --match-development work_dir/online_stgcn_mamba/dev_2026_centered_conv_e18/protocol.json \
+  --run work_dir/online_stgcn_mamba/dev_2026_centered_residual_e18
+```
+
+入口复用 18 轮无分支卷积参考，只训练两个新组。主比较仍为第 32 帧三种扰动等权平均 Top-1，现有无分支参考为 14.00%。`paired_dev.json` 同时比较两条分支之间以及各自相对无分支基线的逐条预测，记录完整序列结果和批量为一的流式耗时。待该开发对照给出信号，再考虑增加缺失时长门控。

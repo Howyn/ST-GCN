@@ -104,6 +104,17 @@ class OnlineTests(unittest.TestCase):
             self.assertTrue(parameter.grad.isfinite().all())
             self.assertGreater(parameter.grad.abs().sum().item(), 0)
 
+    def test_residual_operators_keep_and_train_the_original_convolution(self):
+        models = [self.model(variant) for variant in ("conv_residual", "mamba_residual")]
+        sizes = [sum(p.numel() for p in model.blocks[6].branch.parameters()) for model in models]
+        self.assertEqual(sizes[1] - sizes[0], 64)
+        for model in models:
+            block = model.blocks[6]
+            F.cross_entropy(model(self.clip)[:, -1], torch.tensor([0, 1])).backward()
+            for parameter in (block.temporal.weight, block.branch.project.weight):
+                self.assertTrue(parameter.grad.isfinite().all())
+                self.assertGreater(parameter.grad.abs().sum().item(), 0)
+
     def test_corruption_and_padding_are_prefix_safe(self):
         x = self.clip[0].numpy()
         for condition in CONDITIONS:
@@ -192,7 +203,8 @@ class OnlineTests(unittest.TestCase):
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA unavailable")
     def test_cuda_default_width_stream_and_training_step(self):
         clip = self.clip[:1].to("cuda")
-        modes = [(variant, "legacy") for variant in VARIANTS] + [("conv", "centered"), ("mamba", "centered")]
+        modes = [(variant, "legacy") for variant in ("conv", "mamba", "gru")]
+        modes += [(variant, "centered") for variant in VARIANTS]
         for variant, coordinates in modes:
             with self.subTest(variant=variant, coordinates=coordinates), torch.backends.cudnn.flags(allow_tf32=False):
                 model = OnlineSTGCN(variant, coordinates=coordinates).cuda().eval()

@@ -3,10 +3,15 @@ from dataclasses import dataclass
 
 import torch
 from torch import nn
+from torch.nn import functional as F
 
 from net.mamba_probe import Mamba1
 from net.utils.graph import Graph
 from net.utils.tgcn import ConvTemporalGraphical
+
+
+RESIDUAL_VARIANTS = ("conv_residual", "mamba_residual")
+RESIDUAL_SCALE = 0.1
 
 
 def center_observed_joints(x):
@@ -27,14 +32,23 @@ class JointMixer(nn.Module):
     def __init__(self, channels, variant):
         super().__init__()
         self.embed = nn.Linear(channels, 32, bias=False)
-        self.mixer = (Mamba1(width=32, states=8, kernel=4, expand=1)
-                      if variant == "mamba" else nn.GRU(32, 22, batch_first=True))
-        self.project = nn.Linear(32 if variant == "mamba" else 22, channels, bias=False)
+        if variant == "mamba":
+            self.mixer = Mamba1(width=32, states=8, kernel=4, expand=1)
+        elif variant == "conv":
+            self.mixer = nn.Conv1d(32, 32, 4)
+        else:
+            self.mixer = nn.GRU(32, 22, batch_first=True)
+        self.project = nn.Linear(22 if variant == "gru" else 32, channels, bias=False)
 
     def forward(self, x, state, streaming):
         n, c, t, v = x.shape
         tokens = self.embed(x.permute(0, 3, 2, 1).reshape(n * v, t, c))
-        if isinstance(self.mixer, nn.GRU):
+        if isinstance(self.mixer, nn.Conv1d):
+            signal = tokens.transpose(1, 2)
+            history = F.pad(signal, (3, 0)) if state is None else torch.cat((state, signal), dim=-1)
+            tokens = F.silu(self.mixer(history)).transpose(1, 2)
+            state = history[..., -3:].clone(memory_format=torch.contiguous_format) if streaming else None
+        elif isinstance(self.mixer, nn.GRU):
             # Keep the comparison runnable on cuDNN builds without BF16 GRU support.
             with torch.autocast(device_type=x.device.type, enabled=False):
                 tokens, state = self.mixer(tokens.to(self.mixer.weight_ih_l0.dtype), state)
@@ -56,7 +70,8 @@ class CausalBlock(nn.Module):
         self.residual = residual
         if residual and incoming != outgoing:
             self.project = nn.Sequential(nn.Conv2d(incoming, outgoing, 1), ChannelNorm(outgoing))
-        self.joint_mixer = mixer != "conv"
+        self.branch = JointMixer(outgoing, mixer.removesuffix("_residual")) if mixer in RESIDUAL_VARIANTS else None
+        self.joint_mixer = mixer in ("mamba", "gru")
         self.temporal = (JointMixer(outgoing, mixer) if self.joint_mixer
                          else nn.Conv2d(outgoing, outgoing, (9, 1), stride=(stride, 1)))
 
@@ -65,6 +80,9 @@ class CausalBlock(nn.Module):
         phase = -offset % self.stride
         features, _ = self.gcn(x, adjacency)
         features = self.pre(features).relu()
+        branch_state = None
+        if self.branch is not None and state is not None:
+            state, branch_state = state
         if self.joint_mixer:
             y, state = self.temporal(features, state, streaming)
         else:
@@ -75,6 +93,10 @@ class CausalBlock(nn.Module):
             if phase >= x.size(2):
                 return features[:, :, :0], state
             y = self.temporal(history[:, :, phase:])
+        if self.branch is not None:
+            update, branch_state = self.branch(features, branch_state, streaming)
+            y = y + RESIDUAL_SCALE * update
+            state = (state, branch_state) if streaming else None
         y = self.post(y)
         if self.residual:
             residual = x[:, :, phase::self.stride]
@@ -99,7 +121,7 @@ class OnlineSTGCN(nn.Module):
     def __init__(self, variant="mamba", *, in_channels=3, num_class=60, dropout=0.5,
                  channels=(64, 128, 256), coordinates="legacy"):
         super().__init__()
-        if variant not in {"conv", "mamba", "gru"}:
+        if variant not in ("conv", "mamba", "gru", *RESIDUAL_VARIANTS):
             raise ValueError(f"Unknown temporal operator: {variant}")
         if coordinates not in {"legacy", "centered"}:
             raise ValueError(f"Unknown coordinate representation: {coordinates}")
