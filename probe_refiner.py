@@ -111,26 +111,36 @@ def apply_correction(x, refined, alpha):
 
 
 @torch.no_grad()
+def predict_views(model, nets, inputs, alpha, cached_frozen=None):
+    """Shared inference for development and test. Conditions are in CONDITIONS order."""
+    x = inputs.flatten(0, 1)
+    # Clean is used only for computing errors on the common observation support.
+    reference = inputs[:, :1].expand_as(inputs).flatten(0, 1)
+    support = x.ne(0).any(1) & reference.ne(0).any(1)
+    for key, net in nets.items():
+        refined = x if net is None else apply_correction(x, net.refine(x), alpha)
+        if key == "frozen" and cached_frozen is not None:
+            prediction = cached_frozen
+        else:
+            logits = model(refined)
+            if not torch.isfinite(logits).all():
+                raise ValueError(f"Non-finite {key} logits")
+            prediction = logits.argmax(1).view(len(inputs), -1).cpu()
+        distances = (refined - reference).norm(dim=1)
+        error = (distances * support).flatten(1).sum(1) / support.flatten(1).sum(1).clamp_min(1)
+        yield key, prediction, error.view(len(inputs), -1).cpu()
+
+
+@torch.no_grad()
 def evaluate(model, nets, samples, args, *, alpha=1.0):
     loader = DataLoader(ProbeClips(samples, args.seed, False), batch_size=4, num_workers=args.workers)
     labels, predictions = [], {k: [] for k in nets}
     errors = {k: [] for k in nets}
     for i, (batch, label) in enumerate(loader):
         labels.append(label)
-        inputs = batch.to(args.device)
-        x = inputs.flatten(0, 1)
-        # A common support across all variants. Never pass the reference to the refiner.
-        reference = inputs[:, :1].expand_as(inputs).flatten(0, 1)
-        support = x.ne(0).any(1) & reference.ne(0).any(1)
-        for key, net in nets.items():
-            refined = x if net is None else apply_correction(x, net.refine(x), alpha)
-            logits = model(refined)
-            if not torch.isfinite(logits).all():
-                raise ValueError(f"Non-finite {key} logits")
-            predictions[key].append(logits.argmax(1).view(len(label), -1).cpu())
-            distances = (refined - reference).norm(dim=1)
-            error = (distances * support).flatten(1).sum(1) / support.flatten(1).sum(1).clamp_min(1)
-            errors[key].append(error.view(len(label), -1).cpu())
+        for key, pred, error in predict_views(model, nets, batch.to(args.device), alpha):
+            predictions[key].append(pred)
+            errors[key].append(error)
         if i % 50 == 0 or i + 1 == len(loader):
             print(f"Dev {min((i + 1) * 4, len(samples))}/{len(samples)}", flush=True)
 
