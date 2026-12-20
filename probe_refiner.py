@@ -25,11 +25,14 @@ class TrainingWindows(Dataset):
     def __len__(self):
         return len(self.samples)
 
+    def training_input(self, raw, name, index):
+        condition = CONDITIONS[index % len(CONDITIONS)]
+        return raw if condition == "clean" else perturb(raw, name, condition, self.seed)
+
     def __getitem__(self, index):
         path, _ = self.samples[index]
         raw = read_xyz(path)
-        condition = CONDITIONS[index % len(CONDITIONS)]
-        noisy = raw if condition == "clean" else perturb(raw, path.stem, condition, self.seed)
+        noisy = self.training_input(raw, path.stem, index)
         xyz, relative, valid = tracks(torch.from_numpy(noisy)[None])
         target, _, target_valid = tracks(torch.from_numpy(raw)[None])
         # Clean targets determine loss support only. Model inputs use observed values.
