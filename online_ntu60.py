@@ -2,10 +2,12 @@
 import argparse
 import hashlib
 import json
+import os
 import random
 import subprocess
 import time
 from collections import defaultdict
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -287,6 +289,63 @@ def match_development(path, protocol, train, dev):
             raise ValueError(f"Development reference differs in the {name} sample list")
 
 
+@contextmanager
+def development_lock(run):
+    # The OS releases the lock even when the training process is interrupted.
+    with (run / ".develop.lock").open("a+b") as handle:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            raise ValueError(f"Another process is using development run {run}") from error
+        yield
+
+
+def run_development(args, protocol, train, dev):
+    manifest_path = args.run / "protocol.json"
+    manifest = dict(protocol=protocol, train=[list(row) for row in records(train)],
+                    dev=[list(row) for row in records(dev)])
+    if manifest_path.exists():
+        if read_json(manifest_path) != manifest:
+            raise ValueError(f"Saved development protocol or code differs in {args.run}. Use a new --run path.")
+    else:
+        if any(path.name not in {".develop.lock", "protocol.tmp"} for path in args.run.iterdir()):
+            raise ValueError(f"{args.run} contains files without a development manifest. Use a new --run path.")
+        write_json(manifest_path, manifest)
+
+    print(f"train={len(train)} dev={len(dev)} variants={args.variants}", flush=True)
+    for variant in args.variants:
+        checkpoint = args.run / f"{variant}.pt"
+        report = args.run / f"{variant}_dev.json"
+        if report.exists():
+            if not checkpoint.is_file():
+                raise ValueError(f"{report} exists without its checkpoint. Use a new --run path.")
+            print(f"{variant} development complete, reusing {report}", flush=True)
+            continue
+        if checkpoint.is_file():
+            print(f"{variant} loading checkpoint to complete development evaluation", flush=True)
+            model = OnlineSTGCN(variant, coordinates=protocol["coordinates"])
+            model.load_state_dict(torch.load(checkpoint, map_location="cpu", weights_only=True))
+            model.to(args.device)
+        else:
+            model = train_model(variant, train, args, protocol)
+            temporary = checkpoint.with_suffix(".pt.tmp")
+            torch.save(model.state_dict(), temporary)
+            temporary.replace(checkpoint)
+        result = evaluate(model, dev, args, protocol)
+        result["inference_cost"] = benchmark(model, args.device)
+        write_json(report, result)
+        print(f"{variant} dev metrics {json.dumps(result['metrics'])}", flush=True)
+        del model
+
+
 def develop(args):
     commit = revision()
     train, dev = develop_split(args.raw, args.seed, args.train_per_class, args.dev_per_class)
@@ -300,17 +359,13 @@ def develop(args):
     if args.match_development:
         match_development(args.match_development, protocol, train, dev)
         protocol["reference_manifest_sha256"] = sha256(args.match_development)
-    args.run.mkdir(parents=True, exist_ok=False)
-    write_json(args.run / "protocol.json", dict(protocol=protocol, train=records(train), dev=records(dev)))
-    print(f"train={len(train)} dev={len(dev)} variants={args.variants}", flush=True)
-    for variant in args.variants:
-        model = train_model(variant, train, args, protocol)
-        torch.save(model.state_dict(), args.run / f"{variant}.pt")
-        result = evaluate(model, dev, args, protocol)
-        result["inference_cost"] = benchmark(model, args.device)
-        write_json(args.run / f"{variant}_dev.json", result)
-        print(f"{variant} dev metrics {json.dumps(result['metrics'])}", flush=True)
-        del model
+    try:
+        args.run.mkdir(parents=True, exist_ok=args.resume)
+    except FileExistsError:
+        raise ValueError(f"{args.run} already exists. Use --resume with the same code and settings, "
+                         "or choose a new --run path.") from None
+    with development_lock(args.run):
+        run_development(args, protocol, train, dev)
 
 
 def lock_or_test(args):
@@ -379,6 +434,7 @@ def main():
     dev.add_argument("--bf16", action="store_true")
     dev.add_argument("--coordinates", choices=("legacy", "centered"), default="legacy")
     dev.add_argument("--match-development", type=Path, help="Require the saved split and training recipe")
+    dev.add_argument("--resume", action="store_true", help="Reuse a matching development run or create it")
     args = parser.parse_args()
     if args.stage != "lock":
         if args.batch < 1 or args.workers < 0:
@@ -393,7 +449,10 @@ def main():
             parser.error("Use conv alone for development or use conv and mamba, optionally adding gru")
         if args.bf16 and (args.device != "cuda" or not torch.cuda.is_bf16_supported()):
             parser.error("--bf16 requires a CUDA GPU with bfloat16 support")
-        develop(args)
+        try:
+            develop(args)
+        except ValueError as error:
+            parser.error(str(error))
     else:
         lock_or_test(args)
 

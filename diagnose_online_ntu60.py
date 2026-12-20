@@ -141,8 +141,16 @@ def main():
         parser.error("Use a positive batch, at least two clips per class and nonnegative workers/steps")
     if args.device == "cuda" and not torch.cuda.is_available():
         parser.error("CUDA unavailable")
-    manifest = read_json(args.run / "protocol.json")
+    manifest_path = args.run / "protocol.json"
+    if not manifest_path.is_file():
+        parser.error(f"Missing {manifest_path}. Complete development training first.")
+    manifest = read_json(manifest_path)
     protocol = manifest["protocol"]
+    missing = [f"{variant}.pt" for variant in protocol["variants"]
+               if not (args.run / f"{variant}.pt").is_file()]
+    if missing:
+        parser.error(f"Missing checkpoint(s) in {args.run}: {', '.join(missing)}. "
+                     "Complete development training before running diagnostics.")
     seed = protocol["seed"]
     coordinates = protocol.get("coordinates", "legacy")
     fit = select(manifest["train"], args.raw, args.per_class, seed, dev=False)

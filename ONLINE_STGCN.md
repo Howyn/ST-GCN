@@ -84,11 +84,13 @@ git fetch https://gh-proxy.com/https://github.com/Howyn/ST-GCN.git refs/heads/co
 git switch --detach FETCH_HEAD
 python -m unittest discover -s tests -p 'test_online_stgcn.py' -v
 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -u online_ntu60.py develop \
-  --device cuda --bf16 --workers 4 --variants conv --coordinates centered \
+  --device cuda --bf16 --workers 4 --variants conv --coordinates centered --resume \
   --match-development work_dir/online_stgcn_mamba/dev_2026/protocol.json \
-  --run work_dir/online_stgcn_mamba/dev_2026_centered_conv
-OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -u diagnose_online_ntu60.py \
-  --run work_dir/online_stgcn_mamba/dev_2026_centered_conv --overfit-steps 0
+  --run work_dir/online_stgcn_mamba/dev_2026_centered_conv_retry && \
+  OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -u diagnose_online_ntu60.py \
+  --run work_dir/online_stgcn_mamba/dev_2026_centered_conv_retry --overfit-steps 0
 ```
+
+原目录 `dev_2026_centered_conv` 曾在未产生权重的状态下挡住重试，因此这里使用新的目录。相同提交和配置下可以重跑该命令。若某组已有完整权重和开发报告，直接复用。只有权重时补跑开发评估。训练在最终权重产生之前中断时，该组从初始种子重训。
 
 比较第 32 帧及完整序列准确率、预测类别分布、替换成固定坐标时的预测变化，以及受扰输入的 logit 变化。只有恢复出可用的基线后，再做同一输入表示的卷积／Mamba 配对开发实验。

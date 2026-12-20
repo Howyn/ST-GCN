@@ -1,4 +1,8 @@
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -6,6 +10,7 @@ from torch.nn import functional as F
 
 from net.mamba_probe import Mamba1
 from net.online_st_gcn import OnlineSTGCN, center_observed_joints
+import online_ntu60
 from online_ntu60 import CONDITIONS, VARIANTS, collate, corrupt, endpoints, state_bytes
 
 
@@ -138,6 +143,38 @@ class OnlineTests(unittest.TestCase):
                     update, state = net.stream(chunk, state)
                     scores.append(update)
                 self.assert_close(torch.cat(scores, dim=1), expected)
+
+    def test_development_retry_preserves_manifest_and_finished_weights(self):
+        with TemporaryDirectory() as directory:
+            args = SimpleNamespace(run=Path(directory), variants=["conv"], device="cpu")
+            protocol = {"commit": "fixture", "coordinates": "centered"}
+            model = OnlineSTGCN("conv", coordinates="centered")
+            with patch.object(online_ntu60, "train_model", side_effect=RuntimeError("interrupted training")):
+                with online_ntu60.development_lock(args.run):
+                    with self.assertRaisesRegex(RuntimeError, "interrupted training"):
+                        online_ntu60.run_development(args, protocol, [], [])
+            self.assertTrue((args.run / "protocol.json").is_file())
+            self.assertFalse((args.run / "conv.pt").exists())
+            with patch.object(online_ntu60, "train_model", return_value=model) as train, \
+                    patch.object(online_ntu60, "evaluate", side_effect=RuntimeError("interrupted")):
+                with online_ntu60.development_lock(args.run):
+                    with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                        online_ntu60.run_development(args, protocol, [], [])
+                train.assert_called_once()
+            checkpoint = args.run / "conv.pt"
+            digest = online_ntu60.sha256(checkpoint)
+            self.assertFalse((args.run / "conv_dev.json").exists())
+            with patch.object(online_ntu60, "train_model") as train, \
+                    patch.object(online_ntu60, "evaluate", return_value={"metrics": {}}) as evaluate, \
+                    patch.object(online_ntu60, "benchmark", return_value={}):
+                with online_ntu60.development_lock(args.run):
+                    online_ntu60.run_development(args, protocol, [], [])
+                    online_ntu60.run_development(args, protocol, [], [])
+                    with self.assertRaisesRegex(ValueError, "protocol or code differs"):
+                        online_ntu60.run_development(args, {**protocol, "commit": "other"}, [], [])
+                train.assert_not_called()
+                evaluate.assert_called_once()
+            self.assertEqual(digest, online_ntu60.sha256(checkpoint))
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA unavailable")
     def test_cuda_default_width_stream_and_training_step(self):
