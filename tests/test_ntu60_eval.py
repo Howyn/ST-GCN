@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 
 from ntu60_eval import (PROTOCOLS, ROOT, Skeletons, checkpoint, fill_visible_mean,
-                        hold_frames, perturb, read_xyz)
+                        group_in_time, hold_frames, perturb, read_xyz)
 
 
 class TestNTU60(unittest.TestCase):
@@ -32,7 +32,7 @@ class TestNTU60(unittest.TestCase):
                 self.assertFalse(padded[:, 1].any())
             for name, padded in data.items():
                 # A held frame copies both body slots from the donor frame.
-                if name != "frame_hold20":
+                if PROTOCOLS[name].get("fill") != "previous":
                     self.assertFalse(padded[:, 0, :, 1].any())
 
     def test_masks_are_paired_and_deterministic(self):
@@ -84,6 +84,38 @@ class TestNTU60(unittest.TestCase):
         self.assertFalse((joint10 & ~joint20).any())
         frame20 = (run("frame_zero20") == 0).all(axis=(0, 2, 3))
         np.testing.assert_array_equal(frame20, (run("frame_hold20") != x).any(axis=(0, 2, 3)))
+
+    def test_block_counts_and_empty_or_fully_masked_tracks(self):
+        rng = np.random.default_rng(3)
+        valid = rng.random((80, 25, 2)) > 0.1
+        valid[:, 0, 1] = False
+        mask = valid & (rng.random(valid.shape) < 0.2)
+        mask[:, 1] = valid[:, 1]
+        block = group_in_time(valid, mask, rng)
+        self.assertFalse((block & ~valid).any())
+        np.testing.assert_array_equal(mask.sum(0), block.sum(0))
+        for j, m in np.ndindex(25, 2):
+            ranks = np.flatnonzero(block[valid[:, j, m], j, m])
+            self.assertTrue(np.all(np.diff(ranks) == 1))
+
+    def test_block_protocols_match_random_counts(self):
+        x = np.random.default_rng(4).uniform(1, 5, (3, 100, 25, 2)).astype(np.float32)
+        x[:, 11] = 0
+        x[:, :30, :, 1] = 0
+
+        def changed(key):
+            y = perturb(x, "sample", key, 2026)
+            np.testing.assert_array_equal(y, perturb(x, "sample", key, 2026))
+            return (x != y).any(axis=0)
+
+        joint = changed("joint_block20")
+        np.testing.assert_array_equal(joint.sum(0), changed("joint_mean20").sum(0))
+        self.assertFalse(np.array_equal(joint, changed("joint_mean20")))
+        frame = changed("frame_block20").any(axis=(1, 2))
+        self.assertEqual(frame.sum(), changed("frame_hold20").any(axis=(1, 2)).sum())
+        self.assertFalse(frame[11])
+        ranks = np.flatnonzero(frame[x.any(axis=(0, 2, 3))])
+        self.assertTrue(np.all(np.diff(ranks) == 1))
 
     def test_reject_wrong_checkpoint(self):
         with tempfile.TemporaryDirectory() as folder:

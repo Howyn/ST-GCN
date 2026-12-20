@@ -29,8 +29,12 @@ PROTOCOLS = {
     "joint_zero20": {"kind": "joint", "probability": PILOT["joint_probability"], "fill": "zero"},
     "joint_mean20": {"kind": "joint", "probability": 0.2, "fill": "visible_mean"},
     "joint_mean10": {"kind": "joint", "probability": 0.1, "fill": "visible_mean"},
+    "joint_block20": {"kind": "joint", "probability": 0.2, "fill": "visible_mean",
+                      "pattern": "one_block_per_joint_slot", "match_counts": "joint_mean20"},
     "frame_zero20": {"kind": "frame", "probability": PILOT["frame_probability"], "fill": "zero"},
     "frame_hold20": {"kind": "frame", "probability": 0.2, "fill": "previous"},
+    "frame_block20": {"kind": "frame", "probability": 0.2, "fill": "previous",
+                      "pattern": "one_block_per_clip", "match_counts": "frame_hold20"},
 }
 # Preserve the original --pilot CLI, saved keys and random streams.
 LEGACY = {"joint": "joint_zero20", "frame": "frame_zero20"}
@@ -146,6 +150,18 @@ def hold_frames(x, present, mask):
     return out
 
 
+def group_in_time(valid, mask, rng):
+    """Move each column's missing observations into one run on its valid timeline.
+
+    Columns are joint/body slots for E3, or a single shared frame timeline for E4.
+    Sample the start uniformly among feasible starts, without wrapping at the end.
+    """
+    counts = mask.sum(axis=0)
+    starts = rng.integers(0, valid.sum(axis=0) - counts + 1)
+    rank = valid.cumsum(axis=0) - 1
+    return valid & (rank >= starts) & (rank < starts + counts)
+
+
 def perturb(x, name, condition, seed):
     spec = PROTOCOLS[LEGACY.get(condition, condition)]
     kind = spec["kind"]
@@ -159,11 +175,15 @@ def perturb(x, name, condition, seed):
         return out
     if kind == "joint":
         mask = valid & (rng.random(valid.shape) < spec["probability"])
+        if spec.get("pattern") == "one_block_per_joint_slot":
+            mask = group_in_time(valid, mask, rng)
         if spec["fill"] == "visible_mean":
             return fill_visible_mean(x, valid, mask)
     elif kind == "frame":
         present = valid.any(axis=(1, 2))
         mask = present & (rng.random(len(valid)) < spec["probability"])
+        if spec.get("pattern") == "one_block_per_clip":
+            mask = group_in_time(present, mask, rng)
         if spec["fill"] == "previous":
             return hold_frames(x, present, mask)
     else:
@@ -215,6 +235,14 @@ def evaluate(model, dataset, args):
     report["protocols"] = {k: PROTOCOLS[LEGACY.get(k, k)] for k in results}
     if "clean" in top1:
         report["drop_pp"] = {k: top1["clean"] - v for k, v in top1.items() if k != "clean"}
+        clean_ok = np.asarray(results["clean"]) == labels
+        report["paired_vs_clean"] = {}
+        for name, predictions in results.items():
+            if name != "clean":
+                ok = np.asarray(predictions) == labels
+                report["paired_vs_clean"][name] = dict(
+                    correct_to_wrong=int((clean_ok & ~ok).sum()),
+                    wrong_to_correct=int((~clean_ok & ok).sum()))
     if args.pilot:
         mean = sum(top1[k] for k in ("gaussian", "joint", "frame")) / 3
         report.update(pilot=PILOT, mean_corrupted_pct=mean, mean_drop_pp=top1["clean"] - mean)
