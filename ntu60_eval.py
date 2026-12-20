@@ -77,7 +77,7 @@ def load_model(path):
     return model.eval()
 
 
-def test_split(raw):
+def split_samples(raw, *, training):
     if not raw.is_dir():
         raise FileNotFoundError(raw)
     excluded = ROOT / "resource/NTU-RGB-D/samples_with_missing_skeletons.txt"
@@ -92,8 +92,13 @@ def test_split(raw):
         setup, subject, action = map(int, match.groups())
         if not (1 <= setup <= 17 and 1 <= subject <= 40 and 1 <= action <= 60):
             raise ValueError(f"Expected NTU60: {path}")
-        if subject not in TRAIN:
+        if (subject in TRAIN) == training:
             samples.append((path, action - 1))
+    return samples
+
+
+def test_split(raw):
+    samples = split_samples(raw, training=False)
     counts = np.bincount([label for _, label in samples], minlength=60)
     print(f"X-Sub test={len(samples)} classes={np.count_nonzero(counts)}")
     if len(samples) != TEST_SIZE or not counts.all():
