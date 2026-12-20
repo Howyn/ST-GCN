@@ -110,3 +110,24 @@ OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -u online_ntu60.py develop \
   --match-development work_dir/online_stgcn_mamba/dev_2026_centered_conv_retry/protocol.json \
   --run work_dir/online_stgcn_mamba/dev_2026_centered_mamba
 ```
+
+### 中心化配对结果
+
+AutoDL 单种子 2026、训练 4,800 条、开发 1,200 条、两组各 6 轮。单位为 Top-1 %，差值为 Mamba 减因果卷积的百分点。
+
+| 指标 | 因果卷积 | Mamba | 差值 |
+| --- | ---: | ---: | ---: |
+| 第 32 帧，干净 | 6.83 | 5.08 | −1.75 |
+| 第 32 帧，三种扰动等权均值 | 6.14 | 4.94 | −1.19 |
+| 完整序列，干净 | 16.17 | 13.50 | −2.67 |
+| 完整序列，三种扰动等权均值 | 15.28 | 12.69 | −2.58 |
+
+第 32 帧的三种扰动配对中，Mamba 独自答对 49 次，卷积独自答对 92 次，净少答对 43 次。完整序列分别为 132 和 225，净少答对 93 次。分项差值见 `paired_dev.json`。三种扰动重复使用同一组片段，计数按片段和条件累加。本轮结果用于评估第 7 块替换方案及这套训练配方，正式测试暂缓。终端日志未给出中心化两组的耗时，须从配对文件的 `inference_cost` 读取。
+
+两组第 6 轮训练损失仍在下降。下一项开发检查先把因果卷积延长到固定 18 轮，沿用中心化坐标、种子、数据、扰动、学习率和评价端点。使用 `6d61d80`，从相同初始化开始，另存结果。若卷积在更充分的共同预算下得到明显改善，再考虑给 Mamba 同等预算；届时以同预算的两组作结构比较。
+
+```bash
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -u online_ntu60.py develop \
+  --device cuda --bf16 --workers 4 --variants conv --coordinates centered \
+  --epochs 18 --resume --run work_dir/online_stgcn_mamba/dev_2026_centered_conv_e18
+```
