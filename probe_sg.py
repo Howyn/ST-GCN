@@ -1,4 +1,4 @@
-"""Screen a fixed SG(5, 2) filter with and without the calibrated Mamba refiner."""
+"""Screen one temporal filter with and without the calibrated Mamba refiner."""
 import argparse
 import json
 from pathlib import Path
@@ -9,6 +9,7 @@ from torch.utils.data import DataLoader
 from calibrate_refiner import load_run
 from eval_refiner import check_calibration, write_json
 from net.sg_filter import smooth_tracks
+from net.temporal_bilateral import RANGE_MULTIPLIER, TIME_SIGMA, bilateral_tracks
 from ntu60_eval import RAW, ROOT, WEIGHTS, load_model
 from probe_data import CONDITIONS, ProbeClips
 from probe_refiner import apply_correction
@@ -47,10 +48,11 @@ def summarize(predictions, labels):
 
 
 @torch.no_grad()
-def screen(model, refiner, dev, args, calibration, alpha):
+def screen(model, refiner, dev, args, calibration, alpha, filter_fn=smooth_tracks):
     loader = DataLoader(ProbeClips(dev, args.seed, False), batch_size=4, num_workers=args.workers)
     preds = {key: [] for key in ("frozen", "a", "b", "ab")}
     error_sums = {key: torch.zeros(len(CONDITIONS), dtype=torch.float64) for key in preds}
+    move_sums = {key: torch.zeros_like(error_sums[key]) for key in ("b", "ab")}
     for step, (batch, labels) in enumerate(loader):
         start = len(preds["frozen"])
         if labels.tolist() != calibration["labels"][start:start + len(labels)]:
@@ -58,10 +60,19 @@ def screen(model, refiner, dev, args, calibration, alpha):
         inputs = batch.to(args.device)
         x = inputs.flatten(0, 1)
         a = apply_correction(x, refiner.refine(x), alpha)
-        variants = {"frozen": x, "a": a, "b": smooth_tracks(x), "ab": smooth_tracks(a)}
+        variants = {"frozen": x, "a": a, "b": filter_fn(x), "ab": filter_fn(a)}
         # The clean view is used as a reference only after all transforms are complete.
         reference = inputs[:, :1].expand_as(inputs).flatten(0, 1)
         support = x.ne(0).any(1) & reference.ne(0).any(1)
+        counts = support.flatten(1).sum(1).clamp_min(1)
+
+        def sum_mm(left, right):
+            dist = (left - right).norm(dim=1)
+            err = (dist * support).flatten(1).sum(1) / counts
+            return err.view(len(labels), -1).double().sum(0).cpu() * 1000
+
+        move_sums["b"] += sum_mm(variants["b"], x)
+        move_sums["ab"] += sum_mm(variants["ab"], a)
         for name, view in variants.items():
             logits = model(view)
             if not torch.isfinite(logits).all():
@@ -72,15 +83,13 @@ def screen(model, refiner, dev, args, calibration, alpha):
                 if pred != previous[start:start + len(labels)]:
                     raise ValueError(f"Calibration replay mismatch: {name}, batch {step}")
             preds[name].extend(pred)
-            dist = (view - reference).norm(dim=1)
-            err = (dist * support).flatten(1).sum(1) / support.flatten(1).sum(1).clamp_min(1)
-            error_sums[name] += err.view(len(labels), -1).double().sum(0).cpu()
+            error_sums[name] += sum_mm(view, reference)
         if (step + 1) % 50 == 0 or step + 1 == len(loader):
             print(f"Dev {len(preds['ab'])}/{len(dev)}", flush=True)
 
     summary = summarize(preds, calibration["labels"])
-    summary["mean_joint_error_mm"] = {
-        k: dict(zip(CONDITIONS, (v * 1000 / len(dev)).tolist())) for k, v in error_sums.items()}
+    for metric, sums in (("mean_joint_error_mm", error_sums), ("filter_displacement_mm", move_sums)):
+        summary[metric] = {k: dict(zip(CONDITIONS, (v / len(dev)).tolist())) for k, v in sums.items()}
     return summary, preds
 
 
@@ -91,6 +100,7 @@ def main():
     parser.add_argument("--weights", type=Path, default=ROOT / "models" / WEIGHTS)
     parser.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
     parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--filter", choices=("sg5", "bilateral"), default="sg5")
     args = parser.parse_args()
     if args.device == "cuda" and not torch.cuda.is_available():
         parser.error("CUDA unavailable")
@@ -100,10 +110,16 @@ def main():
     calibration = json.loads((args.run / "calibration.json").read_text())
     alpha = check_calibration(report, calibration)
     model = load_model(args.weights).to(args.device).requires_grad_(False)
-    print(f"Development only, n={len(dev)}, seed={args.seed}, alpha={alpha}, SG(5, 2)")
-    summary, preds = screen(model, nets["mamba"], dev, args, calibration, alpha)
-    output = args.run / "sg5_dev.json"
-    result = dict(seed=args.seed, alpha=alpha, filter="SG(5,2) after repair, valid windows only",
+    filter_fn, spec = smooth_tracks, "SG(5,2) after repair, valid windows only"
+    if args.filter == "bilateral":
+        filter_fn = bilateral_tracks
+        spec = dict(name="temporal_bilateral", window=5, time_sigma_frames=TIME_SIGMA,
+                    range_multiplier=RANGE_MULTIPLIER, scale="per_slot_median_abs_second_difference",
+                    valid_windows_only=True, position="after_repair")
+    print(f"Development only, n={len(dev)}, seed={args.seed}, alpha={alpha}, filter={spec}")
+    summary, preds = screen(model, nets["mamba"], dev, args, calibration, alpha, filter_fn)
+    output = args.run / f"{args.filter}_dev.json"
+    result = dict(seed=args.seed, alpha=alpha, filter=spec,
                   protocols=report["protocols"], conditions=list(CONDITIONS), weights=report["weights"],
                   ids=report["dev"], labels=report["labels"], summary=summary, predictions=preds)
     write_json(output, result)
