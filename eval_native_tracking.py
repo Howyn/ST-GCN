@@ -158,14 +158,15 @@ def main():
     ids = [p.stem for p, _ in samples]
     labels = np.asarray([y for _, y in samples])
     loader = DataLoader(TrackingAudit(samples), batch_size=16, num_workers=args.workers)
-    batches = []
+    # Copy each batch into process-local memory instead of retaining transport buffers.
+    counts = np.empty((len(samples), 5), dtype=np.int64)
     done = 0
     for batch in loader:
-        batches.append(batch.numpy())
-        done += len(batch)
+        stop = done + len(batch)
+        counts[done:stop] = batch.numpy()
+        done = stop
         if done % 800 == 0 or done == len(samples):
             print(f"Audited native tracking {done}/{len(samples)}", flush=True)
-    counts = np.concatenate(batches)
     name, cutoff, high = choose_group(counts, ids)
     settings = dict(seed=SEED, alpha=0.5, stgcn=SHA256, split=TEST_IDS_SHA256,
                     refiners={n: digest(args.run / f"{n}.pt") for n in ("mamba", "reset")},
