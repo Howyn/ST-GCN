@@ -174,3 +174,21 @@ OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -u online_ntu60.py develop \
 ```
 
 入口复用 18 轮无分支卷积参考，只训练两个新组。主比较仍为第 32 帧三种扰动等权平均 Top-1，现有无分支参考为 14.00%。`paired_dev.json` 同时比较两条分支之间以及各自相对无分支基线的逐条预测，记录完整序列结果和批量为一的流式耗时。待该开发对照给出信号，再考虑增加缺失时长门控。
+
+### 部位和全身历史对照
+
+逐关节残差对照在第 32 帧的受扰 Top-1 为无分支 14.00%、卷积分支 14.83%、Mamba 分支 14.42%。Mamba 分支在连续关节遮挡和整帧缺失分别落后匹配卷积分支 0.17 和 1.00 个百分点。新对照借鉴 [Parts-Mamba](https://arxiv.org/html/2511.16860v1) 的部位和全身上下文思路，验证共享部位历史是否有利于在线遮挡识别。
+
+第 7 块原 9 步因果卷积保留。分支在每个时刻用原始 XYZ 的非零观测识别可见关节，对躯干及头部、左右臂、左右腿和全身分别做可见关节特征平均，形成六条时间序列。每个部位和全身独立保存时序状态。回写时，每个关节取所属部位输出和全身输出的等权平均，沿用残差系数 0.1。完全缺失的一组以全零输入推进时钟。未使用未来帧或真实扰动掩码。
+
+卷积和 Mamba 分支使用相同的汇聚、回写、初始化和训练配置。新增参数数仍为 12,320 和 12,384，变化限定在分支使用的时序算子。只复用无分支卷积报告，两条部位分支各训练 18 轮。
+
+```bash
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -u online_ntu60.py develop \
+  --device cuda --bf16 --workers 4 --variants conv_parts mamba_parts \
+  --coordinates centered --epochs 18 --resume \
+  --match-development work_dir/online_stgcn_mamba/dev_2026_centered_conv_e18/protocol.json \
+  --run work_dir/online_stgcn_mamba/dev_2026_centered_parts_e18
+```
+
+优先检查 `paired_dev.json` 中 `mamba_parts_vs_conv_parts` 和 `mamba_parts_vs_conv` 的第 32 帧三种扰动等权平均，同时核对连续关节遮挡、连续缺帧和干净准确率。报告也记录逐帧 P95 和缓存。Mamba 组需要同时超过无分支卷积和同输入、近等参数的部位卷积分支，才有理由给模块 B 分配预算。单种子改善仍需复现。

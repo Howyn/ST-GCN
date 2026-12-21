@@ -9,7 +9,7 @@ import torch
 from torch.nn import functional as F
 
 from net.mamba_probe import Mamba1
-from net.online_st_gcn import OnlineSTGCN, center_observed_joints
+from net.online_st_gcn import OnlineSTGCN, PartMixer, center_observed_joints
 import online_ntu60
 from online_ntu60 import CONDITIONS, VARIANTS, collate, corrupt, endpoints, state_bytes
 
@@ -105,15 +105,27 @@ class OnlineTests(unittest.TestCase):
             self.assertGreater(parameter.grad.abs().sum().item(), 0)
 
     def test_residual_operators_keep_and_train_the_original_convolution(self):
-        models = [self.model(variant) for variant in ("conv_residual", "mamba_residual")]
+        models = [self.model(variant) for variant in ("conv_residual", "mamba_residual", "conv_parts", "mamba_parts")]
         sizes = [sum(p.numel() for p in model.blocks[6].branch.parameters()) for model in models]
         self.assertEqual(sizes[1] - sizes[0], 64)
+        self.assertEqual(sizes[:2], sizes[2:])
         for model in models:
             block = model.blocks[6]
             F.cross_entropy(model(self.clip)[:, -1], torch.tensor([0, 1])).backward()
             for parameter in (block.temporal.weight, block.branch.project.weight):
                 self.assertTrue(parameter.grad.isfinite().all())
                 self.assertGreater(parameter.grad.abs().sum().item(), 0)
+            if isinstance(block.branch.mixer, Mamba1):
+                self.assertGreater(block.branch.mixer.A_log.grad.abs().sum().item(), 0)
+
+    def test_part_pool_ignores_missing_joints_and_keeps_global_context(self):
+        branch = PartMixer(1, "conv")
+        features = torch.full((1, 1, 2, 25), 1000.)
+        observed = torch.zeros((1, 2, 25), dtype=torch.bool)
+        features[0, 0, 0, [0, 4, 8]] = torch.tensor([2., 4., 9.])
+        observed[0, 0, [0, 4, 8]] = True
+        self.assert_close(branch.pool(features, observed),
+                          torch.tensor([[[[2., 4., 9., 0., 0., 5.], [0., 0., 0., 0., 0., 0.]]]]))
 
     def test_corruption_and_padding_are_prefix_safe(self):
         x = self.clip[0].numpy()

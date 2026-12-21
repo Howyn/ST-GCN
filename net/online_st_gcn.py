@@ -11,7 +11,11 @@ from net.utils.tgcn import ConvTemporalGraphical
 
 
 RESIDUAL_VARIANTS = ("conv_residual", "mamba_residual")
+PART_VARIANTS = ("conv_parts", "mamba_parts")
 RESIDUAL_SCALE = 0.1
+# NTU's 1-based joint IDs grouped by torso/head and the four limbs.
+NTU_PARTS = ((1, 2, 3, 4, 21), (5, 6, 7, 8, 22, 23), (9, 10, 11, 12, 24, 25),
+             (13, 14, 15, 16), (17, 18, 19, 20))
 
 
 def center_observed_joints(x):
@@ -59,6 +63,30 @@ class JointMixer(nn.Module):
         return self.project(tokens).reshape(n, v, t, c).permute(0, 3, 2, 1), state
 
 
+class PartMixer(JointMixer):
+    """Maintain one temporal track per body part and one for the whole body."""
+
+    def __init__(self, channels, variant):
+        super().__init__(channels, variant)
+        local = torch.zeros(25, len(NTU_PARTS))
+        for index, joints in enumerate(NTU_PARTS):
+            local[[joint - 1 for joint in joints], index] = 1
+        self.register_buffer("membership", torch.cat((local, torch.ones(25, 1)), dim=1))
+        self.register_buffer("part_index", local.argmax(dim=1))
+
+    def pool(self, features, observed):
+        # Observations come from raw XYZ before centering and any learned transforms.
+        counts = observed.to(features.dtype) @ self.membership
+        sums = features.masked_fill(~observed[:, None], 0) @ self.membership
+        return sums / counts[:, None].clamp_min(1)
+
+    def forward(self, x, state, streaming, observed):
+        tokens = self.pool(x, observed)
+        update, state = super().forward(tokens, state, streaming)
+        local = update[..., :-1].index_select(-1, self.part_index)
+        return (local + update[..., -1:]) * 0.5, state
+
+
 class CausalBlock(nn.Module):
     def __init__(self, incoming, outgoing, partitions, stride, residual, mixer, dropout):
         super().__init__()
@@ -70,12 +98,17 @@ class CausalBlock(nn.Module):
         self.residual = residual
         if residual and incoming != outgoing:
             self.project = nn.Sequential(nn.Conv2d(incoming, outgoing, 1), ChannelNorm(outgoing))
-        self.branch = JointMixer(outgoing, mixer.removesuffix("_residual")) if mixer in RESIDUAL_VARIANTS else None
+        self.branch = None
+        self.part_context = mixer in PART_VARIANTS
+        if self.part_context:
+            self.branch = PartMixer(outgoing, mixer.removesuffix("_parts"))
+        elif mixer in RESIDUAL_VARIANTS:
+            self.branch = JointMixer(outgoing, mixer.removesuffix("_residual"))
         self.joint_mixer = mixer in ("mamba", "gru")
         self.temporal = (JointMixer(outgoing, mixer) if self.joint_mixer
                          else nn.Conv2d(outgoing, outgoing, (9, 1), stride=(stride, 1)))
 
-    def forward(self, x, adjacency, offset, state, streaming):
+    def forward(self, x, adjacency, offset, state, streaming, observed=None):
         # Offset counts inputs to this block, rather than frames at the camera.
         phase = -offset % self.stride
         features, _ = self.gcn(x, adjacency)
@@ -94,7 +127,10 @@ class CausalBlock(nn.Module):
                 return features[:, :, :0], state
             y = self.temporal(history[:, :, phase:])
         if self.branch is not None:
-            update, branch_state = self.branch(features, branch_state, streaming)
+            if self.part_context:
+                update, branch_state = self.branch(features, branch_state, streaming, observed)
+            else:
+                update, branch_state = self.branch(features, branch_state, streaming)
             y = y + RESIDUAL_SCALE * update
             state = (state, branch_state) if streaming else None
         y = self.post(y)
@@ -121,7 +157,7 @@ class OnlineSTGCN(nn.Module):
     def __init__(self, variant="mamba", *, in_channels=3, num_class=60, dropout=0.5,
                  channels=(64, 128, 256), coordinates="legacy"):
         super().__init__()
-        if variant not in ("conv", "mamba", "gru", *RESIDUAL_VARIANTS):
+        if variant not in ("conv", "mamba", "gru", *RESIDUAL_VARIANTS, *PART_VARIANTS):
             raise ValueError(f"Unknown temporal operator: {variant}")
         if coordinates not in {"legacy", "centered"}:
             raise ValueError(f"Unknown coordinate representation: {coordinates}")
@@ -162,6 +198,10 @@ class OnlineSTGCN(nn.Module):
         start = 0 if state is None else state.frames
         if state is not None and (state.last_logits.size(0) != n or state.layers[0].size(0) != n * m):
             raise ValueError("Start a new stream when batch size or person slots change")
+        observed = None
+        if self.blocks[6].part_context:
+            # Only block 5 has downsampled before block 7; it emits even global frames.
+            observed = x[:, :, (-start % 2)::2].ne(0).any(dim=1).permute(0, 3, 1, 2).reshape(n * m, -1, v)
         if self.coordinates == "centered":
             x = center_observed_joints(x)
         x = x.permute(0, 4, 2, 3, 1).reshape(n * m, t, v * c)
@@ -171,7 +211,8 @@ class OnlineSTGCN(nn.Module):
         for i, (block, importance) in enumerate(zip(self.blocks, self.edge_importance)):
             if x.size(2) == 0:
                 break
-            x, caches[i] = block(x, self.A * importance, offset, caches[i], streaming)
+            x, caches[i] = block(x, self.A * importance, offset, caches[i], streaming,
+                                 observed=observed if block.part_context else None)
             offset = (offset + block.stride - 1) // block.stride
 
         previous_steps = (start + self.output_stride - 1) // self.output_stride
