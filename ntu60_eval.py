@@ -109,14 +109,14 @@ def test_split(raw):
     return samples
 
 
-def read_xyz(path):
+def read_xyz(path, *, dtype=np.float32):
     # Preserve file order and the first two bodies, just like tools/ntu_gendata.py.
     # Parse only XYZ to avoid constructing thousands of dictionaries per clip.
     with path.open("rb") as file:
         frames = int(file.readline())
         if not 1 <= frames <= 300:
             raise ValueError(f"Unexpected frame count {frames}: {path}")
-        x = np.zeros((3, frames, 25, 2), dtype=np.float32)
+        x = np.zeros((3, frames, 25, 2), dtype=dtype)
         for t in range(frames):
             for person in range(int(file.readline())):
                 file.readline()  # body metadata
@@ -125,7 +125,7 @@ def read_xyz(path):
                     raise ValueError(f"Unexpected joint count {joints}: {path}")
                 rows = [file.readline().split(None, 3)[:3] for _ in range(joints)]
                 if person < 2:
-                    x[:, t, :, person] = np.asarray(rows, dtype=np.float32).T
+                    x[:, t, :, person] = np.asarray(rows, dtype=dtype).T
     if not np.isfinite(x).all() or not x.any():
         raise ValueError(f"Non-finite or empty skeleton: {path}")
     return x
